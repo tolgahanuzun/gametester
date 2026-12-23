@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { ConflictError } from "../../src/contracts/errors.js";
 import type { Finding } from "../../src/contracts/finding.js";
 import { LeaseLostError, RunStore } from "../../src/runner/store.js";
+import { validateFindings } from "../../src/report/validator.js";
 import { removeDir, tempDir } from "../helpers.js";
 
 const dirs: string[] = [];
@@ -158,6 +159,41 @@ describe("SQLite RunStore", () => {
     expect(page2.nextCursor).toBeNull();
     expect(page1.findings[0]!.findingId).toBe("fnd_0000");
     expect(page2.findings[4]!.findingId).toBe("fnd_0054");
+    store.close();
+  });
+
+  it("reconciles an interim finding with final validation in SQLite and exposes the same result", () => {
+    const store = makeStore();
+    const run = store.createBatchAndRun(batchInput(null)).run;
+    const interim: Finding = {
+      findingId: "fnd_interim",
+      runId: run.runId,
+      class: "confirmed",
+      severity: "P1",
+      confidence: "high",
+      category: "technical",
+      title: "Interim issue",
+      description: "Needs final evidence validation",
+      evidenceIds: ["obs_missing"],
+      createdAt: new Date(1000).toISOString(),
+    };
+    store.addFinding(interim);
+    expect(store.listFindings(run.runId).findings).toEqual([interim]);
+
+    const validation = validateFindings([interim, { ...interim, findingId: "fnd_other_run", runId: "run_other" }], {
+      runId: run.runId,
+      observationIds: new Set(),
+      artifactIds: new Set(),
+      timelineSeqs: new Set(),
+    });
+    expect(validation).toMatchObject({ downgraded: 1, rejected: 1 });
+    expect(validation.findings).toHaveLength(1);
+    store.upsertFinding(validation.findings[0]!);
+
+    const apiFindings = store.listFindings(run.runId).findings;
+    expect(apiFindings).toEqual(validation.findings);
+    expect(apiFindings[0]).toMatchObject({ class: "hypothesis", confidence: "low", category: "hypothesis" });
+    expect(JSON.parse(JSON.stringify(apiFindings))).toEqual(JSON.parse(JSON.stringify(validation.findings)));
     store.close();
   });
 

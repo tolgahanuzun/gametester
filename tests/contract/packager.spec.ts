@@ -93,4 +93,19 @@ describe("delivery packager", () => {
     expect(result.checksums).toContain(`${reportHash}  report.md`);
     expect(result.checksums).not.toContain("storageState");
   });
+
+  it("includes carried resume evidence in the ZIP and checksum manifest", async () => {
+    const dir = seedRunDir();
+    const rel = "artifacts/carried/artifact_from_run-a_screen.png";
+    const bytes = Buffer.from("carried screenshot");
+    fs.mkdirSync(path.dirname(path.join(dir, rel)), { recursive: true });
+    fs.writeFileSync(path.join(dir, rel), bytes);
+    const out = path.join(tempDir("gqa-out-"), "carried.zip");
+    dirs.push(path.dirname(out));
+    const result = await packageRun(dir, out);
+    const hash = crypto.createHash("sha256").update(bytes).digest("hex");
+    expect(result.entries).toContain(rel);
+    expect(result.checksums).toContain(`${hash}  ${rel}`);
+    expect(readZipEntryNames(fs.readFileSync(out))).toContain(rel);
+  });
 });

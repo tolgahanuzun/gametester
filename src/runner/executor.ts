@@ -329,6 +329,13 @@ export async function executeRun(input: ExecuteRunInput): Promise<ExecuteRunResu
 
   if (snapshot.resumeFromRunId) {
     const prevRunDir = path.join(path.dirname(runDir), snapshot.resumeFromRunId);
+    const previousSnapshot = store.getRunSnapshot(snapshot.resumeFromRunId);
+    if (!previousSnapshot || previousSnapshot.projectId !== snapshot.projectId ||
+        JSON.stringify(previousSnapshot.target) !== JSON.stringify(snapshot.target) ||
+        previousSnapshot.buildDigest !== snapshot.buildDigest ||
+        previousSnapshot.buildVersion !== snapshot.buildVersion) {
+      throw new Error("Cannot resume: the project target or build content differs from the previous run. Restart the run to use the current build.");
+    }
     try {
       const restored = JSON.parse(fs.readFileSync(path.join(prevRunDir, "memory.json"), "utf-8")) as Partial<PolicyMemory>;
       for (const key of ["learnedMechanics", "levelStrategy", "levelProgress"] as const) if (typeof restored[key] === "string") memory[key] = restored[key]!.slice(0, 5000);
@@ -361,11 +368,14 @@ export async function executeRun(input: ExecuteRunInput): Promise<ExecuteRunResu
         if (!prevArt) return null;
         const srcPath = path.join(prevRunDir, prevArt.relPath);
         if (!fs.existsSync(srcPath)) return null;
-        const destRel = path.posix.join("carried", path.basename(prevArt.relPath));
+        const safeName = `${crypto.createHash("sha256").update(oldId).digest("hex").slice(0, 16)}-${path.basename(prevArt.relPath)}`;
+        const destRel = path.posix.join("artifacts", "carried", safeName);
         const destPath = path.join(runDir, destRel);
         try {
           fs.mkdirSync(path.dirname(destPath), { recursive: true });
           fs.copyFileSync(srcPath, destPath);
+          const copiedHash = crypto.createHash("sha256").update(fs.readFileSync(destPath)).digest("hex");
+          if (copiedHash !== prevArt.sha256) { fs.rmSync(destPath, { force: true }); return null; }
           const rec = store.addArtifact(
             {
               runId,
@@ -401,6 +411,7 @@ export async function executeRun(input: ExecuteRunInput): Promise<ExecuteRunResu
             findingId: newFindingId(),
             runId,
             evidenceIds,
+            ...(evidenceIds.length !== (prevFinding.evidenceIds ?? []).length ? { class: "hypothesis" as const, confidence: "low" as const, category: "hypothesis" as const } : {}),
             validationNote: note,
           };
           store.addFinding(carried, fence);

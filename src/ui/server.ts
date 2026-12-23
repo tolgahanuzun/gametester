@@ -1,5 +1,6 @@
 import { ChromiumDriver } from "../drivers/chromium/chromium-driver.js";
 import { resolveTarget } from "../target/resolver.js";
+import { computeBuildManifest } from "../target/static-server.js";
 import { languageInstruction } from "../policies/providers/openai-compat.js";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -489,7 +490,7 @@ async function analyzeGame(service: PlaytestService, projectId: string, disconne
   if (useOmp) {
     log("Starting OMP agent (read-only code + screenshot analysis)...");
     const tmpDir = path.resolve(service.dataDir, "tmp");
-    fs.mkdirSync(tmpDir, { recursive: true });
+    fs.mkdirSync(tmpDir, { recursive: true, mode: 0o700 });
     const runTag = randomUUID();
     const shotPath = path.join(tmpDir, `omp-analyze-${runTag}.jpg`);
     const ompAgentDir = path.join(tmpDir, `omp-agent-${runTag}`);
@@ -498,7 +499,7 @@ async function analyzeGame(service: PlaytestService, projectId: string, disconne
     const ompExtraArgs: string[] = [];
     const ompEnv: NodeJS.ProcessEnv = {};
     if (config.provider === "openai-compat" && config.baseUrl && config.model) {
-      fs.mkdirSync(ompAgentDir, { recursive: true });
+      fs.mkdirSync(ompAgentDir, { recursive: true, mode: 0o700 });
       const modelsJson = {
         providers: {
           "agent-studio": {
@@ -525,7 +526,7 @@ async function analyzeGame(service: PlaytestService, projectId: string, disconne
           },
         },
       };
-      fs.writeFileSync(path.join(ompAgentDir, "models.json"), JSON.stringify(modelsJson, null, 2), "utf-8");
+      fs.writeFileSync(path.join(ompAgentDir, "models.json"), JSON.stringify(modelsJson, null, 2), { encoding: "utf-8", mode: 0o600 });
       ompEnv.PI_CODING_AGENT_DIR = ompAgentDir;
       ompEnv.OMP_AGENT_DIR = ompAgentDir;
       ompExtraArgs.push("--provider", "agent-studio", "--model", config.model);
@@ -1238,11 +1239,16 @@ export async function startUiServer(options: UiServerOptions = {}): Promise<UiSe
             const mode = body && typeof body === "object" && (body as { mode?: unknown }).mode === "restart" ? "restart" : "resume";
             const prev = service.getRun(runId);
             const snap = service.store.getRunSnapshot(runId);
-            if (mode === "resume" && snap?.buildVersion !== undefined) {
-              const builds = service.listBuilds(prev.projectId);
-              const current = builds[builds.length - 1];
-              if (current && current.version !== snap.buildVersion) {
-                throw new UiHttpError(409, "resume_build_changed", "Cannot resume because the project build changed after this run.");
+            if (mode === "resume" && snap) {
+              const project = service.loadProject(prev.projectId).parsed.manifest;
+              const currentTarget = project.targets.find((target) => target.id === snap.target.id);
+              let currentDigest: string | null = null;
+              if (currentTarget?.type === "static-dir") {
+                currentDigest = computeBuildManifest(path.resolve(currentTarget.dir)).digest;
+              }
+              const targetMatches = !!currentTarget && JSON.stringify(currentTarget) === JSON.stringify(snap.target);
+              if (!targetMatches || currentDigest !== snap.buildDigest) {
+                throw new UiHttpError(409, "resume_build_changed", "Cannot resume because the project target or build content changed after this run. Restart to use the current build.");
               }
             }
             const baseGoal = snap?.scenario.goal ?? undefined;

@@ -339,6 +339,12 @@ describe("agent configuration", () => {
     const oldBin = process.env.GAMETESTER_OMP_BIN;
     const oldArgs = process.env.GAMETESTER_OMP_ARGS;
     const tmp = tempDir("gqa-omp-analyze-");
+    const startCapture = vi.spyOn(ChromiumDriver.prototype, "start").mockResolvedValue(undefined);
+    const captureAnalysis = vi.spyOn(ChromiumDriver.prototype, "captureAnalysis").mockResolvedValue({
+      info: { title: "Mock game", viewport: { width: 800, height: 600 }, canvasCount: 1, buttons: [] },
+      screenshotDataUrl: "data:image/jpeg;base64,bW9jaw==",
+    });
+    const closeCapture = vi.spyOn(ChromiumDriver.prototype, "close").mockResolvedValue(undefined);
     const script = path.join(tmp, "mock-omp-json.mjs");
     const analysis = {
       genre: "Arcade", summary: "Keyboard game", controls: ["Space"],
@@ -347,6 +353,12 @@ describe("agent configuration", () => {
       })),
     };
     fs.writeFileSync(script, `
+      import fs from 'node:fs';
+      import path from 'node:path';
+      const models = JSON.parse(fs.readFileSync(path.join(process.env.OMP_AGENT_DIR, 'models.json'), 'utf8'));
+      fs.writeFileSync(${JSON.stringify(path.join(tmp, "child-argv.json"))}, JSON.stringify(process.argv));
+      if (models.providers['agent-studio'].apiKey !== 'regression-fake-key') process.exit(9);
+      if (process.platform !== 'win32' && (fs.statSync(path.join(process.env.OMP_AGENT_DIR, 'models.json')).mode & 0o777) !== 0o600) process.exit(10);
       process.stdout.write(JSON.stringify({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: ${JSON.stringify(JSON.stringify(analysis))} }] } }) + "\\n");
     `, "utf-8");
     process.env.GAMETESTER_OMP_BIN = process.execPath;
@@ -358,13 +370,16 @@ describe("agent configuration", () => {
       });
       expect(project.status).toBe(201);
       const { projectId } = JSON.parse(project.body.toString());
-      expect((await save({ language: "en", provider: "fake", analysisEngine: "omp" })).status).toBe(200);
+      expect((await save({ language: "en", provider: "openai-compat", baseUrl: "http://127.0.0.1:11434/v1", model: "test-model", apiKey: "regression-fake-key", analysisEngine: "omp" })).status).toBe(200);
       const result = await rawRequest(server.port, `/api/projects/${projectId}/analyze`, {
         method: "POST", headers: { "Content-Type": "application/json" }, body: "{}",
       });
       expect(result.status, result.body.toString().slice(0, 200)).toBe(200);
       const data = JSON.parse(result.body.toString());
       expect(data).toMatchObject({ engine: "omp", ok: true, language: "en", analysis });
+      expect(JSON.parse(fs.readFileSync(path.join(tmp, "child-argv.json"), "utf8")).join(" ")).not.toContain("regression-fake-key");
+      const tmpRoot = path.join(dataDir, "tmp");
+      expect(fs.readdirSync(tmpRoot).filter((name) => name.startsWith("omp-agent-") || name.startsWith("omp-analyze-"))).toEqual([]);
       const saved = JSON.parse((await rawRequest(server.port, `/api/projects/${projectId}/analysis`)).body.toString());
       expect(saved).toEqual({ ...data, found: true, savedAt: expect.any(String) });
     } finally {
@@ -372,6 +387,9 @@ describe("agent configuration", () => {
       else process.env.GAMETESTER_OMP_BIN = oldBin;
       if (oldArgs === undefined) delete process.env.GAMETESTER_OMP_ARGS;
       else process.env.GAMETESTER_OMP_ARGS = oldArgs;
+      startCapture.mockRestore();
+      captureAnalysis.mockRestore();
+      closeCapture.mockRestore();
       removeDir(tmp);
     }
   }, 40000);
