@@ -7,6 +7,7 @@ export interface WorkerOptions {
   dataDir?: string;
   pollMs?: number;
   leaseTtlMs?: number;
+  concurrency?: number;
   once?: boolean;
   headless?: boolean;
   workerId?: string;
@@ -36,6 +37,7 @@ export function startWorker(options: WorkerOptions = {}): WorkerHandle {
     options.workerId ?? `wrk_${process.pid}_${crypto.randomBytes(4).toString("hex")}`;
   const pollMs = Math.max(20, options.pollMs ?? 250);
   const leaseTtlMs = Math.max(500, options.leaseTtlMs ?? 5000);
+  const concurrency = Math.max(1, Math.min(4, Math.floor(options.concurrency ?? 1)));
   const log = options.log ?? (() => {});
   let stopping = false;
   let lastRecover = 0;
@@ -50,7 +52,65 @@ export function startWorker(options: WorkerOptions = {}): WorkerHandle {
   }, 1000);
   heartbeat.unref?.();
 
+  const runClaimed = async (run: NonNullable<ReturnType<typeof store.claimNextRun>>) => {
+    log(`claimed run ${run.runId} (${run.projectId}/${run.scenarioId}, profile=${run.profileId})`);
+    try {
+      const snapshot = store.getRunSnapshot(run.runId);
+      if (!snapshot) {
+        throw new Error(
+          `Run snapshot missing for ${run.runId}; refusing to execute from the live project registry`,
+        );
+      }
+      const result = await executeRun({
+        runId: run.runId,
+        store,
+        dataDir: service.dataDir,
+        snapshot,
+        workerOwner: workerId,
+        leaseGeneration: run.leaseGeneration,
+        leaseTtlMs,
+        headless: options.headless ?? true,
+      });
+      log(
+        `finished run ${run.runId}: state=${result.run.state} verdict=${result.run.verdict} stop=${result.run.stopReason} findings=${result.findings.length}`,
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      log(`run ${run.runId} crashed: ${msg}`);
+      try {
+        const cur = store.requireRun(run.runId);
+        if (!isTerminalState(cur.state)) {
+          store.updateRun(
+            run.runId,
+            {
+              state: "failed",
+              verdict: "inconclusive",
+              stopReason: "harness_error",
+              finishedAt: new Date().toISOString(),
+              errorMessage: msg,
+            },
+            { owner: workerId, generation: run.leaseGeneration },
+          );
+        }
+      } catch {
+        /* best effort */
+      }
+      try {
+        service.ensureRunReport(run.runId);
+      } catch {
+        /* best effort */
+      }
+    } finally {
+      try {
+        store.releaseLease(run.runId, workerId, run.leaseGeneration);
+      } catch {
+        /* ignore */
+      }
+    }
+  };
+
   const done = (async () => {
+    const active = new Set<Promise<void>>();
     try {
       while (!stopping) {
         const now = Date.now();
@@ -71,75 +131,37 @@ export function startWorker(options: WorkerOptions = {}): WorkerHandle {
           lastRecover = now;
         }
 
-        let run;
-        try {
-          run = store.claimNextRun(workerId, leaseTtlMs, now);
-        } catch (err) {
-          log(`claim error: ${err instanceof Error ? err.message : String(err)}`);
-          await sleep(pollMs);
-          continue;
+        let claimedAny = false;
+        while (!stopping && active.size < concurrency) {
+          let run;
+          try {
+            run = store.claimNextRun(workerId, leaseTtlMs, Date.now());
+          } catch (err) {
+            log(`claim error: ${err instanceof Error ? err.message : String(err)}`);
+            break;
+          }
+          if (!run) break;
+          claimedAny = true;
+          const task = runClaimed(run).finally(() => {
+            active.delete(task);
+          });
+          active.add(task);
+          if (options.once) break;
         }
-        if (!run) {
+
+        if (active.size === 0) {
           if (options.once) break;
           await sleep(pollMs);
           continue;
         }
-
-        log(`claimed run ${run.runId} (${run.projectId}/${run.scenarioId}, profile=${run.profileId})`);
-        try {
-          const snapshot = store.getRunSnapshot(run.runId);
-          if (!snapshot) {
-            throw new Error(
-              `Run snapshot missing for ${run.runId}; refusing to execute from the live project registry`,
-            );
-          }
-          const result = await executeRun({
-            runId: run.runId,
-            store,
-            dataDir: service.dataDir,
-            snapshot,
-            workerOwner: workerId,
-            leaseGeneration: run.leaseGeneration,
-            leaseTtlMs,
-            headless: options.headless ?? true,
-          });
-          log(
-            `finished run ${run.runId}: state=${result.run.state} verdict=${result.run.verdict} stop=${result.run.stopReason} findings=${result.findings.length}`,
-          );
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          log(`run ${run.runId} crashed: ${msg}`);
-          try {
-            const cur = store.requireRun(run.runId);
-            if (!isTerminalState(cur.state)) {
-              store.updateRun(
-                run.runId,
-                {
-                  state: "failed",
-                  verdict: "inconclusive",
-                  stopReason: "harness_error",
-                  finishedAt: new Date().toISOString(),
-                  errorMessage: msg,
-                },
-                { owner: workerId, generation: run.leaseGeneration },
-              );
-            }
-          } catch {
-            /* best effort */
-          }
-          try {
-            service.ensureRunReport(run.runId);
-          } catch {
-            /* best effort */
-          }
-        } finally {
-          try {
-            store.releaseLease(run.runId, workerId, run.leaseGeneration);
-          } catch {
-            /* ignore */
-          }
+        if (options.once && claimedAny) {
+          await Promise.allSettled([...active]);
+          break;
         }
-        if (options.once) break;
+        await Promise.race([...active, sleep(pollMs)]);
+      }
+      if (active.size > 0) {
+        await Promise.allSettled([...active]);
       }
     } finally {
       clearInterval(heartbeat);

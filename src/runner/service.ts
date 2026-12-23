@@ -2,6 +2,7 @@ import { scalePreset } from "../contracts/playtime.js";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import zlib from "node:zlib";
 import YAML from "yaml";
 import {
   BUILTIN_PRESETS,
@@ -869,6 +870,107 @@ export class PlaytestService {
       zipBytes: packaged.bytes,
       zipSha256: packaged.sha256,
       artifact,
+    };
+  }
+
+  getBatchSummary(batchId: string): {
+    batchId: string;
+    total: number;
+    passed: number;
+    failed: number;
+    partial: number;
+    cancelled: number;
+    inconclusive: number;
+    running: number;
+    queued: number;
+    verdict: "passed" | "failed" | "partial" | "inconclusive" | "running";
+    runs: ReturnType<RunStore["listRuns"]>;
+  } {
+    const runs = this.store.listRuns().filter((r) => r.batchId === batchId);
+    if (runs.length === 0) {
+      throw new UnknownTargetError(`Unknown batch: ${batchId}`);
+    }
+    let passed = 0;
+    let failed = 0;
+    let partial = 0;
+    let cancelled = 0;
+    let inconclusive = 0;
+    let running = 0;
+    let queued = 0;
+    for (const r of runs) {
+      if (r.state === "queued") queued++;
+      else if (!isTerminalState(r.state)) running++;
+      else if (r.state === "cancelled") cancelled++;
+      else if (r.verdict === "passed") passed++;
+      else if (r.verdict === "failed") failed++;
+      else if (r.verdict === "partial") partial++;
+      else inconclusive++;
+    }
+    const verdict =
+      running > 0 || queued > 0
+        ? "running"
+        : failed > 0
+          ? "failed"
+          : partial > 0 || cancelled > 0
+            ? "partial"
+            : passed === runs.length
+              ? "passed"
+              : "inconclusive";
+    return {
+      batchId,
+      total: runs.length,
+      passed,
+      failed,
+      partial,
+      cancelled,
+      inconclusive,
+      running,
+      queued,
+      verdict,
+      runs,
+    };
+  }
+
+  exportRunAsRoute(runId: string): {
+    version: 1;
+    name: string;
+    sourceRunId: string;
+    steps: RouteStep[];
+  } {
+    const run = this.getRun(runId);
+    const snap = this.store.getRunSnapshot(runId);
+    const dir = this.runDir(runId);
+    const rawPath = path.join(dir, "timeline.jsonl");
+    const gzPath = path.join(dir, "timeline.jsonl.gz");
+    const timelinePath = fs.existsSync(rawPath) ? rawPath : fs.existsSync(gzPath) ? gzPath : null;
+    const steps: RouteStep[] = [];
+    if (timelinePath) {
+      const content = timelinePath.endsWith(".gz")
+        ? zlib.gunzipSync(fs.readFileSync(timelinePath)).toString("utf-8")
+        : fs.readFileSync(timelinePath, "utf-8");
+      for (const line of content.split(/\r?\n/)) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        try {
+          const ev = JSON.parse(trimmed) as { type?: string; action?: unknown; description?: string };
+          if (ev.type === "action.executed" && ev.action && typeof ev.action === "object") {
+            const candidate = {
+              action: ev.action,
+              ...(typeof ev.description === "string" && ev.description ? { description: ev.description } : {}),
+            };
+            const parsed = RouteSchema.shape.steps.element.safeParse(candidate);
+            if (parsed.success) steps.push(parsed.data);
+          }
+        } catch {
+          /* skip malformed line */
+        }
+      }
+    }
+    return {
+      version: 1,
+      name: `${snap?.scenario.id ?? run.scenarioId} (recorded)`,
+      sourceRunId: runId,
+      steps,
     };
   }
 
