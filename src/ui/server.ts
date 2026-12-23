@@ -371,14 +371,13 @@ async function runPiAnalysis(
       },
     },
   };
-  fs.writeFileSync(path.join(piAgentDir, "models.json"), JSON.stringify(modelsJson, null, 2), "utf-8");
+  fs.writeFileSync(path.join(piAgentDir, "models.json"), JSON.stringify(modelsJson, null, 2), { encoding: "utf-8", mode: 0o600 });
   const fullPrompt = `${prompt}\n\nPage info: ${JSON.stringify({ title: info.title, viewport: info.viewport, canvasCount: info.canvasCount, buttons: info.buttons })}\nInspect the game files in the current directory (read-only) and the attached screenshot, then output ONLY the requested JSON object.`;
   const piCmd = process.platform === "win32" ? "pi.cmd" : "pi";
   const piArgs = [
     "--agent-dir", piAgentDir,
     "--provider", "agent-studio",
     "--model", config.model,
-    ...(config.apiKey ? ["--api-key", config.apiKey] : []),
     "-p", "--mode", "json", "--no-session",
     "--tools", "read,find,grep,ls",
     "--no-extensions",
@@ -530,7 +529,6 @@ async function analyzeGame(service: PlaytestService, projectId: string, disconne
       ompEnv.PI_CODING_AGENT_DIR = ompAgentDir;
       ompEnv.OMP_AGENT_DIR = ompAgentDir;
       ompExtraArgs.push("--provider", "agent-studio", "--model", config.model);
-      if (config.apiKey) ompExtraArgs.push("--api-key", config.apiKey);
     }
     const fullPrompt = `${prompt}\n\nPage info: ${JSON.stringify({ title: info.title, viewport: info.viewport, canvasCount: info.canvasCount, buttons: info.buttons })}\nInspect the game files in the current directory (read-only) and the attached screenshot (@${shotPath}), then output ONLY the requested JSON object.`;
     try {
@@ -1240,6 +1238,13 @@ export async function startUiServer(options: UiServerOptions = {}): Promise<UiSe
             const mode = body && typeof body === "object" && (body as { mode?: unknown }).mode === "restart" ? "restart" : "resume";
             const prev = service.getRun(runId);
             const snap = service.store.getRunSnapshot(runId);
+            if (mode === "resume" && snap?.buildVersion !== undefined) {
+              const builds = service.listBuilds(prev.projectId);
+              const current = builds[builds.length - 1];
+              if (current && current.version !== snap.buildVersion) {
+                throw new UiHttpError(409, "resume_build_changed", "Cannot resume because the project build changed after this run.");
+              }
+            }
             const baseGoal = snap?.scenario.goal ?? undefined;
             const durationMinutes = snap?.preset.maxWallMs
               ? Math.max(1, Math.min(180, Math.round(snap.preset.maxWallMs / 60_000)))

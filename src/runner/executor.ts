@@ -350,6 +350,39 @@ export async function executeRun(input: ExecuteRunInput): Promise<ExecuteRunResu
       }
     }
     try {
+      const prevArtifacts = new Map(
+        store.listArtifacts(snapshot.resumeFromRunId).map((art) => [art.artifactId, art]),
+      );
+      const remappedArtifactIds = new Map<string, string>();
+      const remapEvidenceId = (oldId: string): string | null => {
+        const cached = remappedArtifactIds.get(oldId);
+        if (cached) return cached;
+        const prevArt = prevArtifacts.get(oldId);
+        if (!prevArt) return null;
+        const srcPath = path.join(prevRunDir, prevArt.relPath);
+        if (!fs.existsSync(srcPath)) return null;
+        const destRel = path.posix.join("carried", path.basename(prevArt.relPath));
+        const destPath = path.join(runDir, destRel);
+        try {
+          fs.mkdirSync(path.dirname(destPath), { recursive: true });
+          fs.copyFileSync(srcPath, destPath);
+          const rec = store.addArtifact(
+            {
+              runId,
+              kind: prevArt.kind,
+              relPath: destRel,
+              mime: prevArt.mime,
+              bytes: prevArt.bytes,
+              sha256: prevArt.sha256,
+            },
+            fence,
+          );
+          remappedArtifactIds.set(oldId, rec.artifactId);
+          return rec.artifactId;
+        } catch {
+          return null;
+        }
+      };
       let cursor: string | null = null;
       do {
         const page = store.listFindings(snapshot.resumeFromRunId, { limit: 50, cursor });
@@ -360,10 +393,14 @@ export async function executeRun(input: ExecuteRunInput): Promise<ExecuteRunResu
                 ? prevFinding.validationNote
                 : `${originTag}. ${prevFinding.validationNote}`)
             : originTag;
+          const evidenceIds = (prevFinding.evidenceIds ?? [])
+            .map((id) => remapEvidenceId(id))
+            .filter((id): id is string => id !== null);
           const carried: Finding = {
             ...prevFinding,
             findingId: newFindingId(),
             runId,
+            evidenceIds,
             validationNote: note,
           };
           store.addFinding(carried, fence);
@@ -1593,10 +1630,8 @@ export async function executeRun(input: ExecuteRunInput): Promise<ExecuteRunResu
     });
     validatedFindings = [...carriedFindings, ...validation.findings];
     for (const f of validatedFindings) {
-      if (!flushedFindingIds.has(f.findingId)) {
-        store.addFinding(f, fence);
-        flushedFindingIds.add(f.findingId);
-      }
+      store.upsertFinding(f, fence);
+      flushedFindingIds.add(f.findingId);
     }
 
     const stats = finalDriver?.getStats?.() ?? {

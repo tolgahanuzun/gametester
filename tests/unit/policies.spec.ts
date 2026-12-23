@@ -131,18 +131,22 @@ describe("ExplorePolicy", () => {
     expect(decision.note).toContain("invalid_action_schema");
   });
 
-  it("does not blindly trust low confidence and falls back to wait", async () => {
+  it("does not blindly trust low confidence and caps to a single step", async () => {
     const provider = new StubProvider(() => ({
-      plan: [{ action: { kind: "tap", at: { x: 0.5, y: 0.5 } } }],
+      plan: [
+        { action: { kind: "tap", at: { x: 0.5, y: 0.5 } } },
+        { action: { kind: "tap", at: { x: 0.2, y: 0.2 } } },
+      ],
       confidence: 0.1,
     }));
     const policy = new ExplorePolicy({ provider });
     const decision = await policy.decide(context());
-    expect(decision.plan[0]!.spec.kind).toBe("wait");
-    expect(decision.note).toBe("low_confidence_fallback");
+    expect(decision.plan).toHaveLength(1);
+    expect(decision.plan[0]!.spec.kind).toBe("tap");
+    expect(decision.note).toBe("low_confidence_single_step");
   });
 
-  it("caps plans to 3 actions and strips disallowed reload", async () => {
+  it("caps plans to 3 actions, strips disallowed reload, and drops redundant waits", async () => {
     const provider = new StubProvider(() => ({
       plan: [
         { action: { kind: "tap", at: { x: 0.1, y: 0.1 } } },
@@ -154,8 +158,8 @@ describe("ExplorePolicy", () => {
     }));
     const policy = new ExplorePolicy({ provider });
     const decision = await policy.decide(context({ allowReload: false }));
-    expect(decision.plan).toHaveLength(2);
-    expect(decision.plan.map((p) => p.spec.kind)).toEqual(["tap", "wait"]);
+    expect(decision.plan).toHaveLength(1);
+    expect(decision.plan.map((p) => p.spec.kind)).toEqual(["tap"]);
   });
 
   it("propagates ProviderError so the runner can close partial", async () => {
@@ -166,24 +170,30 @@ describe("ExplorePolicy", () => {
     await expect(policy.decide(context())).rejects.toBeInstanceOf(ProviderError);
   });
 
-  it("walks the stuck recovery ladder: alternative input -> reload -> stuck done", async () => {
-    const provider = new StubProvider(() => ({
-      plan: [{ action: { kind: "wait", durationMs: 100 } }],
-      confidence: 1,
-    }));
+  it("walks the stuck recovery ladder: recovery hint -> reload -> stuck done", async () => {
+    let sawAlternative = false;
+    const provider: ModelProvider = {
+      name: "stub-recovery",
+      wantsImage: false,
+      async decide(input) {
+        if (input.memory.lastSteps.some((s) => s.startsWith("RECOVERY:"))) {
+          sawAlternative = true;
+        }
+        return {
+          plan: [{ action: { kind: "wait", durationMs: 100 } }],
+          confidence: 1,
+        };
+      },
+    };
     const policy = new ExplorePolicy({ provider });
     const ctx = context();
     ctx.memory.lastActionSignature = "wait:100";
-    let sawAlternative = false;
     let sawReload = false;
     let sawStuck = false;
     for (let i = 0; i < 40 && !sawStuck; i++) {
       const decision = await policy.decide(ctx);
       const kind = decision.plan[0]?.spec.kind;
-      if (kind === "press" && !sawAlternative) {
-        sawAlternative = true;
-        expect(decision.note).toContain("stuck");
-      } else if (kind === "reload") {
+      if (kind === "reload") {
         sawReload = true;
       } else if (decision.done && decision.stuck) {
         sawStuck = true;

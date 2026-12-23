@@ -684,6 +684,19 @@ export class RunStore {
     });
   }
 
+  upsertFinding(finding: Finding, fence?: LeaseFence): void {
+    this.withTransaction(() => {
+      if (fence) this.assertFence(finding.runId, fence);
+      const updated = this.db
+        .prepare(`UPDATE findings SET class = ?, severity = ?, confidence = ?, payload_json = ? WHERE finding_id = ? AND run_id = ?`)
+        .run(finding.class, finding.severity, finding.confidence, JSON.stringify(finding), finding.findingId, finding.runId);
+      if (Number(updated.changes) > 0) return;
+      this.db
+        .prepare(`INSERT INTO findings (finding_id, run_id, class, severity, confidence, payload_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`)
+        .run(finding.findingId, finding.runId, finding.class, finding.severity, finding.confidence, JSON.stringify(finding), finding.createdAt);
+    });
+  }
+
   listFindings(
     runId: string,
     options: { limit?: number; cursor?: string | null } = {},

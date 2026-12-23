@@ -289,7 +289,7 @@ describe("GT-05 observation modes and findings", () => {
     });
     const policy = new ExplorePolicy({ provider });
     const decision = await policy.decide(context());
-    expect(decision.note).toBe("low_confidence_fallback");
+    expect(decision.note).toBe("low_confidence_single_step");
     expect(decision.findings ?? []).toHaveLength(0);
   });
 });
@@ -308,7 +308,8 @@ describe("GT-05/GT-06 OpenAICompatProvider", () => {
       const body = JSON.parse(String(init?.body)) as {
         messages: Array<{ role: string; content: unknown }>;
       };
-      const userContent = body.messages[1]!.content as Array<{ type: string; text?: string }>;
+      const lastMsg = body.messages[body.messages.length - 1]!;
+      const userContent = lastMsg.content as Array<{ type: string; text?: string }>;
       bodies.push(userContent[0]!.text ?? "");
       return chatResponse(JSON.stringify({ plan: [], done: true }));
     };

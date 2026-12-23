@@ -42,7 +42,8 @@ function extractUserContent(rawBody: string): CapturedRequest {
     const parsed = JSON.parse(rawBody) as {
       messages?: Array<{ role?: string; content?: unknown }>;
     };
-    const user = parsed.messages?.find((m) => m.role === "user");
+    const users = parsed.messages?.filter((m) => m.role === "user") ?? [];
+    const user = users[users.length - 1];
     if (Array.isArray(user?.content)) {
       for (const part of user.content as Array<{ type?: string; text?: string }>) {
         if (part.type === "text" && typeof part.text === "string") text += part.text;
