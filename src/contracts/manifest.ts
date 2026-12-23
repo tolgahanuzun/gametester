@@ -177,7 +177,7 @@ export const ModelConfigSchema = z
     model: z.string().min(1).optional(),
     apiKeyEnv: z.string().min(1).optional(),
     allowExternalModel: z.boolean().default(false),
-    timeoutMs: z.number().int().min(100).max(120000).default(15000),
+    timeoutMs: z.number().int().min(100).max(120000).default(90000),
     maxRetries: z.number().int().min(0).max(5).default(2),
     maxRetryDelayMs: z.number().int().min(10).max(60000).default(5000),
   })

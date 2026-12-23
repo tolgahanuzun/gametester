@@ -491,14 +491,54 @@ async function analyzeGame(service: PlaytestService, projectId: string, disconne
     log("Starting OMP agent (read-only code + screenshot analysis)...");
     const tmpDir = path.resolve(service.dataDir, "tmp");
     fs.mkdirSync(tmpDir, { recursive: true });
-    const shotPath = path.join(tmpDir, `omp-analyze-${randomUUID()}.jpg`);
+    const runTag = randomUUID();
+    const shotPath = path.join(tmpDir, `omp-analyze-${runTag}.jpg`);
+    const ompAgentDir = path.join(tmpDir, `omp-agent-${runTag}`);
     const base64 = screenshotDataUrl.replace(/^data:image\/[^;]+;base64,/, "");
     fs.writeFileSync(shotPath, Buffer.from(base64, "base64"));
+    const ompExtraArgs: string[] = [];
+    const ompEnv: NodeJS.ProcessEnv = {};
+    if (config.provider === "openai-compat" && config.baseUrl && config.model) {
+      fs.mkdirSync(ompAgentDir, { recursive: true });
+      const modelsJson = {
+        providers: {
+          "agent-studio": {
+            name: "Agent Studio",
+            baseUrl: normalizeBase(config.baseUrl),
+            api: "openai-completions",
+            ...(config.apiKey ? { apiKey: config.apiKey } : {}),
+            authHeader: true,
+            models: [
+              {
+                id: config.model,
+                name: config.model,
+                input: ["text", "image"],
+                cost: {
+                  input: config.inputPrice ?? 0,
+                  output: config.outputPrice ?? 0,
+                  cacheRead: config.cacheReadPrice ?? 0,
+                  cacheWrite: 0,
+                },
+                contextWindow: config.contextSize ?? 128000,
+                maxTokens: 16384,
+              },
+            ],
+          },
+        },
+      };
+      fs.writeFileSync(path.join(ompAgentDir, "models.json"), JSON.stringify(modelsJson, null, 2), "utf-8");
+      ompEnv.PI_CODING_AGENT_DIR = ompAgentDir;
+      ompEnv.OMP_AGENT_DIR = ompAgentDir;
+      ompExtraArgs.push("--provider", "agent-studio", "--model", config.model);
+      if (config.apiKey) ompExtraArgs.push("--api-key", config.apiKey);
+    }
     const fullPrompt = `${prompt}\n\nPage info: ${JSON.stringify({ title: info.title, viewport: info.viewport, canvasCount: info.canvasCount, buttons: info.buttons })}\nInspect the game files in the current directory (read-only) and the attached screenshot (@${shotPath}), then output ONLY the requested JSON object.`;
     try {
       const stdout = await runOmpJson({
         cwd: gameDir,
         prompt: fullPrompt,
+        extraArgs: ompExtraArgs,
+        env: ompEnv,
         timeoutMs: 180_000,
         signal: disconnected,
         log,
@@ -513,6 +553,7 @@ async function analyzeGame(service: PlaytestService, projectId: string, disconne
       throw new UiHttpError(502, "omp_error", "OMP agent could not produce three valid test proposals.");
     } finally {
       fs.rmSync(shotPath, { force: true });
+      fs.rmSync(ompAgentDir, { recursive: true, force: true });
     }
   }
   if (usePi) {
@@ -582,6 +623,70 @@ async function analyzeGame(service: PlaytestService, projectId: string, disconne
     process.stderr.write(`[ui] analyze failed: ${detail.slice(0, 400)}\n`);
     throw new UiHttpError(502, "analysis_failed", "Could not obtain three valid test proposals. Check the vision model and API connection.");
   }
+}
+
+interface RunLineageEntry {
+  parentRunId: string;
+  rootRunId: string;
+  mode: "resume" | "restart";
+  createdAt: string;
+}
+
+function readRunLineage(dataDir: string): Record<string, RunLineageEntry> {
+  const file = path.join(dataDir, "run-lineage.json");
+  try {
+    if (!fs.existsSync(file)) return {};
+    const parsed = JSON.parse(fs.readFileSync(file, "utf-8")) as unknown;
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, RunLineageEntry>)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+function recordRunLineage(dataDir: string, newRunId: string, parentRunId: string, mode: "resume" | "restart"): void {
+  const map = readRunLineage(dataDir);
+  const rootRunId = map[parentRunId]?.rootRunId ?? parentRunId;
+  map[newRunId] = { parentRunId, rootRunId, mode, createdAt: new Date().toISOString() };
+  writeFileAtomic(path.join(dataDir, "run-lineage.json"), JSON.stringify(map, null, 2));
+}
+
+function getRunHistory(service: PlaytestService, runId: string) {
+  const map = readRunLineage(service.dataDir);
+  const rootRunId = map[runId]?.rootRunId ?? runId;
+  const relatedIds = new Set<string>([rootRunId]);
+  for (const [id, entry] of Object.entries(map)) {
+    if (entry.rootRunId === rootRunId) relatedIds.add(id);
+  }
+  const items: Array<{
+    runId: string;
+    attempt: number;
+    mode: "initial" | "resume" | "restart";
+    state: string;
+    verdict: string | null;
+    actionsCount: number;
+    createdAt: string;
+  }> = [];
+  for (const id of relatedIds) {
+    try {
+      const r = service.getRun(id);
+      items.push({
+        runId: r.runId,
+        attempt: 0,
+        mode: id === rootRunId ? "initial" : (map[id]?.mode ?? "restart"),
+        state: r.state,
+        verdict: r.verdict,
+        actionsCount: r.actionsCount,
+        createdAt: r.createdAt,
+      });
+    } catch {
+      /* skip missing runs */
+    }
+  }
+  items.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+  items.forEach((item, idx) => { item.attempt = idx + 1; });
+  return items;
 }
 
 const StartRunBody = z
@@ -1121,12 +1226,47 @@ export async function startUiServer(options: UiServerOptions = {}): Promise<UiSe
               run,
               findingsCount: service.store.countFindings(runId),
               artifacts: service.store.listArtifacts(runId),
+              history: getRunHistory(service, runId),
             });
             return;
           }
           if (segments.length === 4 && segments[3] === "cancel" && method === "POST") {
             const result = service.cancelRun(runId);
             sendJson(res, 200, { run: result.run, alreadyTerminal: result.alreadyTerminal });
+            return;
+          }
+          if (segments.length === 4 && segments[3] === "retry" && method === "POST") {
+            const body = await readJsonBody(req);
+            const mode = body && typeof body === "object" && (body as { mode?: unknown }).mode === "restart" ? "restart" : "resume";
+            const prev = service.getRun(runId);
+            const snap = service.store.getRunSnapshot(runId);
+            const baseGoal = snap?.scenario.goal ?? undefined;
+            const durationMinutes = snap?.preset.maxWallMs
+              ? Math.max(1, Math.min(180, Math.round(snap.preset.maxWallMs / 60_000)))
+              : undefined;
+            const resumeNote =
+              mode === "resume" && prev.actionsCount > 0
+                ? `\n\n[Continue from previous run ${prev.runId}: stopped after ${prev.actionsCount} actions (${prev.stopReason ?? prev.state}). Continue progressing and complete the remaining objectives.]`
+                : "";
+            const nextGoal = baseGoal ? (baseGoal + resumeNote).slice(0, 16_000) : undefined;
+            const started = service.startRun({
+              projectId: prev.projectId,
+              scenarioId: prev.scenarioId,
+              profileId: prev.profileId,
+              presetId: prev.presetId,
+              goal: nextGoal,
+              durationMinutes,
+              resumeFromRunId: mode === "resume" ? prev.runId : undefined,
+            });
+            recordRunLineage(service.dataDir, started.run.runId, prev.runId, mode);
+            sendJson(res, 201, {
+              run: started.run,
+              batchId: started.batchId,
+              created: started.created,
+              resumedFrom: prev.runId,
+              mode,
+              workerAvailable: service.store.hasLiveWorker(),
+            });
             return;
           }
           if (segments.length === 4 && segments[3] === "findings" && method === "GET") {

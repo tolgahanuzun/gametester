@@ -24,6 +24,8 @@ export interface BrowserDriver {
   getLatestFrameDataUrl?(maxBytes?: number): string | null;
   drainTelemetry(): TelemetryEvent[];
   releaseInputs(): Promise<void>;
+  /** Pause/resume page script execution (e.g. while waiting for a slow model call). */
+  pauseExecution?(paused: boolean): Promise<void>;
   close(): Promise<void>;
   getStats?(): { screenshotsSaved: number; screenshotsDropped: number; artifactBytes: number };
 }

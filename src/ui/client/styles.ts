@@ -222,7 +222,10 @@ details.advanced .adv-body{display:grid;gap:12px;margin-top:10px;min-width:0}
 .f-evidence img{width:96px;height:60px;object-fit:cover;border:1px solid var(--border);border-radius:var(--radius);display:block}
 .chip{font-family:var(--mono);font-size:11px;color:var(--muted);border:1px solid var(--border);border-radius:var(--radius);padding:2px 6px;overflow-wrap:anywhere}
 .f-actions{display:flex;gap:8px;flex-wrap:wrap}
+.artifacts-panel{margin-top:16px}
+.artifacts-pager{display:flex;align-items:center;gap:8px;font-size:12px;color:var(--muted)}
 .artifacts{list-style:none;margin:0;padding:0;display:grid;gap:8px;min-width:0}
+.artifacts-grid{grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:10px}
 .artifacts li{border:1px solid var(--border);border-radius:var(--radius);padding:8px;display:grid;gap:6px;background:var(--surface2);min-width:0}
 .artifacts li.empty{border:0;background:transparent;padding:12px}
 .artifacts img{max-width:100%;border-radius:var(--radius);display:block}

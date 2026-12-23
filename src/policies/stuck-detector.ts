@@ -56,7 +56,10 @@ export class StuckDetector {
     if (hash && this.lastHash) {
       hashDistance = hammingDistance(hash, this.lastHash);
       if (hashDistance <= this.hashThreshold) this.noChangeCount++;
-      else this.noChangeCount = 0;
+      else {
+        this.noChangeCount = 0;
+        this.recoveryStage = 0;
+      }
     } else {
       // First observation is the baseline for future no-change comparisons.
       this.noChangeCount = hash ? 1 : 0;

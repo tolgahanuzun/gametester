@@ -67,6 +67,7 @@ export interface StartRunInput {
   profileIds?: string[];
   presetId?: string;
   idempotencyKey?: string | null;
+  resumeFromRunId?: string;
 }
 
 export interface StartRunResult {
@@ -525,6 +526,7 @@ export class PlaytestService {
         permissions: { allowReload: scenario.allowReload },
         buildDigest,
         ...(latestBuild ? { buildVersion: latestBuild.version, buildLabel: latestBuild.label } : {}),
+        ...(input.resumeFromRunId ? { resumeFromRunId: input.resumeFromRunId } : {}),
         createdAt,
       };
       const payload = {

@@ -177,6 +177,7 @@ export function ompJsonStream(log?: (message: string) => void): OmpJsonStream {
 export interface OmpJsonOptions {
   prompt?: string;
   cwd?: string;
+  extraArgs?: string[];
   timeoutMs?: number;
   signal?: AbortSignal;
   log?: (message: string) => void;
@@ -189,7 +190,7 @@ export interface OmpJsonOptions {
  */
 export function runOmpJson(options: OmpJsonOptions = {}): Promise<string> {
   const resolved = resolveOmpCommand("json");
-  const args = [...resolved.args];
+  const args = [...resolved.args, ...(options.extraArgs ?? [])];
   if (options.prompt !== undefined) args.push(options.prompt);
   return new Promise<string>((resolve, reject) => {
     let child: ChildProcess;

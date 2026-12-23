@@ -690,7 +690,7 @@ export const JS_VIEWS = `  var scalePreset = ${scalePreset.toString()};
     var tabs = el('div', 'tabs');
     tabs.setAttribute('role', 'tablist');
     inspector.appendChild(tabs);
-    var names = [['activity', 'run.tabActivity'], ['findings', 'run.tabFindings'], ['timeline', 'run.tabTimeline'], ['artifacts', 'run.tabArtifacts']];
+    var names = [['activity', 'run.tabActivity'], ['findings', 'run.tabFindings'], ['timeline', 'run.tabTimeline']];
     var panels = {};
     names.forEach(function (pair) {
       var b = el('button', '', t(pair[1]));
@@ -721,12 +721,21 @@ export const JS_VIEWS = `  var scalePreset = ${scalePreset.toString()};
     var tlist = el('ul', 'timeline');
     tlist.id = 'timeline';
     panels.timeline.appendChild(tlist);
-    var alist = el('ul', 'artifacts');
-    alist.id = 'artifacts';
-    panels.artifacts.appendChild(alist);
     names.forEach(function (pair) { inspector.appendChild(panels[pair[0]]); });
     layout.append(stage, inspector);
-    detail.appendChild(layout);
+
+    var artPanel = el('section', 'panel artifacts-panel');
+    var artHead = el('div', 'panel-head');
+    var artPager = el('div', 'artifacts-pager');
+    artPager.id = 'artifacts-pager';
+    artHead.append(el('h2', '', t('run.tabArtifacts')), artPager);
+    var artBody = el('div', 'panel-body');
+    var alist = el('ul', 'artifacts artifacts-grid');
+    alist.id = 'artifacts';
+    artBody.appendChild(alist);
+    artPanel.append(artHead, artBody);
+
+    detail.append(layout, artPanel);
     updateHeader(data);
     renderArtifacts(data);
     renderTimelineList(false);
@@ -764,6 +773,17 @@ export const JS_VIEWS = `  var scalePreset = ${scalePreset.toString()};
       pills.appendChild(el('span', 'pill vd-' + (run.verdict || 'none'), t('run.verdict') + ': ' + (run.verdict || '—')));
       if (run.stopReason) pills.appendChild(el('span', 'pill', t('run.stopReason') + ': ' + run.stopReason));
       if (run.errorMessage) pills.appendChild(el('span', 'pill st-failed', t('run.error') + ': ' + run.errorMessage));
+      if (Array.isArray(data.history) && data.history.length > 1) {
+        pills.appendChild(el('span', 'pill', t('run.history') + ':'));
+        data.history.forEach(function (h) {
+          var isCur = h.runId === run.runId;
+          var label = '#' + h.attempt + ' ' + h.state + (h.actionsCount ? ' (' + h.actionsCount + ')' : '');
+          var link = el('a', isCur ? 'pill st-running' : 'pill', label);
+          link.href = '#run/' + encodeURIComponent(h.runId);
+          link.title = h.runId + ' · ' + h.mode;
+          pills.appendChild(link);
+        });
+      }
     }
     var actions = byId('run-actions');
     if (actions) {
@@ -782,6 +802,27 @@ export const JS_VIEWS = `  var scalePreset = ${scalePreset.toString()};
         actions.appendChild(cancel);
       }
       if (isTerminal(run.state)) {
+        if (run.state === 'failed' || run.state === 'blocked' || run.state === 'cancelled' || run.verdict !== 'pass') {
+          var resumeBtn = el('button', 'primary', t('run.resume'));
+          resumeBtn.type = 'button';
+          resumeBtn.onclick = function () {
+            resumeBtn.disabled = true;
+            api('/api/runs/' + encodeURIComponent(run.runId) + '/retry', {
+              method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ mode: 'resume' })
+            }).then(function (res) { loadRuns(); location.hash = '#run/' + encodeURIComponent(res.run.runId); })
+              .catch(function (err) { resumeBtn.disabled = false; alert(localizeError(err)); });
+          };
+          var restartBtn = el('button', '', t('run.restart'));
+          restartBtn.type = 'button';
+          restartBtn.onclick = function () {
+            restartBtn.disabled = true;
+            api('/api/runs/' + encodeURIComponent(run.runId) + '/retry', {
+              method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ mode: 'restart' })
+            }).then(function (res) { loadRuns(); location.hash = '#run/' + encodeURIComponent(res.run.runId); })
+              .catch(function (err) { restartBtn.disabled = false; alert(localizeError(err)); });
+          };
+          actions.append(resumeBtn, restartBtn);
+        }
         var archive = el('a', 'primary', t('run.downloadZip'));
         archive.href = '/api/runs/' + encodeURIComponent(run.runId) + '/archive';
         archive.setAttribute('download', '');
@@ -817,8 +858,18 @@ export const JS_VIEWS = `  var scalePreset = ${scalePreset.toString()};
     var meta = byId('frame-time');
     if (!body || !strip) return;
     var images = (data.artifacts || []).filter(function (a) { return (a.mime || '').indexOf('image/') === 0; });
-    if (state.selectedFrameId && !images.some(function (a) { return a.artifactId === state.selectedFrameId; })) state.selectedFrameId = null;
-    if (!state.selectedFrameId && images.length) state.selectedFrameId = images[images.length - 1].artifactId;
+    if (state.stageRunId !== data.run.runId) {
+      state.stageRunId = data.run.runId;
+      state.selectedFrameId = null;
+      state.userPinnedFrame = false;
+    }
+    if (state.selectedFrameId && !images.some(function (a) { return a.artifactId === state.selectedFrameId; })) {
+      state.selectedFrameId = null;
+      state.userPinnedFrame = false;
+    }
+    if ((!state.selectedFrameId || !state.userPinnedFrame) && images.length) {
+      state.selectedFrameId = images[images.length - 1].artifactId;
+    }
     body.textContent = '';
     strip.textContent = '';
     if (!images.length) {
@@ -846,18 +897,49 @@ export const JS_VIEWS = `  var scalePreset = ${scalePreset.toString()};
       thumb.alt = a.kind;
       thumb.loading = 'lazy';
       b.appendChild(thumb);
-      b.onclick = function () { state.selectedFrameId = a.artifactId; renderStage(state.detail); };
+      b.onclick = function () {
+        state.selectedFrameId = a.artifactId;
+        state.userPinnedFrame = a.artifactId !== images[images.length - 1].artifactId;
+        renderStage(state.detail);
+      };
       strip.appendChild(b);
     });
   }
   function renderArtifacts(data) {
     renderStage(data);
     var list = byId('artifacts');
+    var pager = byId('artifacts-pager');
     if (!list) return;
     list.textContent = '';
+    if (pager) pager.textContent = '';
     var artifacts = data.artifacts || [];
     if (!artifacts.length) { list.appendChild(el('li', 'empty', t('run.artifactsEmpty'))); return; }
-    artifacts.forEach(function (a) {
+    var pageSize = 12;
+    var totalPages = Math.max(1, Math.ceil(artifacts.length / pageSize));
+    if (state.artifactRunId !== data.run.runId) {
+      state.artifactRunId = data.run.runId;
+      state.artifactPage = 1;
+    }
+    var page = Math.min(totalPages, Math.max(1, state.artifactPage || 1));
+    state.artifactPage = page;
+    var start = (page - 1) * pageSize;
+    var slice = artifacts.slice(start, start + pageSize);
+    if (pager) {
+      if (totalPages > 1) {
+        var prev = el('button', 'btn-sm', '←');
+        prev.type = 'button';
+        prev.disabled = page <= 1;
+        prev.onclick = function () { state.artifactPage = page - 1; renderArtifacts(data); };
+        var next = el('button', 'btn-sm', '→');
+        next.type = 'button';
+        next.disabled = page >= totalPages;
+        next.onclick = function () { state.artifactPage = page + 1; renderArtifacts(data); };
+        pager.append(prev, el('span', 'mono', page + ' / ' + totalPages + ' (' + artifacts.length + ')'), next);
+      } else {
+        pager.append(el('span', 'mono', String(artifacts.length)));
+      }
+    }
+    slice.forEach(function (a) {
       var li = el('li');
       var url = artifactUrl(data.run.runId, a.artifactId);
       if ((a.mime || '').indexOf('image/') === 0) {
@@ -991,8 +1073,13 @@ export const JS_VIEWS = `  var scalePreset = ${scalePreset.toString()};
     var list = byId('timeline');
     if (!list) return;
     list.textContent = '';
-    if (!state.timelineEvents.length) { list.appendChild(el('li', 'empty', t('run.timelineEmpty'))); return; }
-    state.timelineEvents.forEach(function (ev) {
+    var total = state.timelineEvents.length;
+    if (!total) { list.appendChild(el('li', 'empty', t('run.timelineEmpty'))); return; }
+    var visible = total > 50 ? state.timelineEvents.slice(-50) : state.timelineEvents;
+    if (total > 50) {
+      list.appendChild(el('li', 'empty', visible.length + ' / ' + total));
+    }
+    visible.forEach(function (ev) {
       var li = el('li');
       li.appendChild(el('span', 'seq', '#' + ev.seq));
       li.appendChild(document.createTextNode(JSON.stringify(ev)));

@@ -758,14 +758,15 @@ describe("QA templates, batches, builds and project lifecycle", () => {
     method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
   });
 
-  it("serves the six QA persona templates with ready-to-use goal prompts", async () => {
+  it("serves the seven QA persona templates with ready-to-use goal prompts", async () => {
     const response = await rawRequest(server.port, "/api/qa-templates");
     expect(response.status).toBe(200);
     const { templates } = JSON.parse(response.body.toString()) as {
       templates: Array<{ id: string; title: string; goal: string; persona: string }>;
     };
-    expect(templates).toHaveLength(6);
+    expect(templates).toHaveLength(7);
     expect(templates.map((t) => t.id)).toEqual([
+      "00-autonomous-full-playtest",
       "01-first-time-novice-player",
       "02-chaos-breaker-adversarial",
       "03-ui-ux-visual-layout-auditor",
@@ -773,7 +774,7 @@ describe("QA templates, batches, builds and project lifecycle", () => {
       "05-core-loop-smoke-and-edge-cases",
       "06-soak-stability-memory",
     ]);
-    const novice = templates[0]!;
+    const novice = templates.find((t) => t.id === "01-first-time-novice-player")!;
     expect(novice.title).toContain("First-Time Novice");
     expect(novice.goal).toContain("Act as a first-time player");
     expect(novice.goal.length).toBeLessThanOrEqual(16_000);

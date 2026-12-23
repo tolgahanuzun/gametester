@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import path from "node:path";
 import {
   chromium,
   type APIResponse,
@@ -40,6 +41,8 @@ export interface ChromiumDriverOptions {
   perfSampling?: boolean;
   perfSampleIntervalMs?: number;
   headless?: boolean;
+  /** Optional local storageState JSON path to restore game progress on resume. */
+  storageStatePath?: string;
   allowReload?: boolean;
   launchTimeoutMs?: number;
   readyTimeoutMs?: number;
@@ -135,6 +138,7 @@ export class ChromiumDriver implements BrowserDriver {
   private seq = 0;
   private latestObservationId: string | null = null;
   private perfTimer: NodeJS.Timeout | null = null;
+  private storageTimer: NodeJS.Timeout | null = null;
   private perfLast: PerfSamplePayload | null = null;
   private starting = false;
   private latestFramePng: Buffer | null = null;
@@ -220,6 +224,24 @@ export class ChromiumDriver implements BrowserDriver {
     });
     this.browser = browser;
 
+    let resumeStorageState: unknown = undefined;
+    if (typeof this.options.storageStatePath === "string" && fs.existsSync(this.options.storageStatePath)) {
+      try {
+        const raw = JSON.parse(fs.readFileSync(this.options.storageStatePath, "utf-8")) as {
+          cookies?: unknown[];
+          origins?: Array<{ origin: string; localStorage: Array<{ name: string; value: string }> }>;
+        };
+        const currentOrigin = new URL(target.url).origin;
+        if (Array.isArray(raw.origins)) {
+          raw.origins = raw.origins.map((o) =>
+            /^http:\/\/127\.0\.0\.1:\d+$/i.test(o.origin) ? { ...o, origin: currentOrigin } : o,
+          );
+        }
+        resumeStorageState = raw;
+      } catch {
+        /* ignore malformed storageState */
+      }
+    }
     const context = await browser.newContext({
       viewport: profile.viewport,
       deviceScaleFactor: profile.deviceScaleFactor,
@@ -229,6 +251,7 @@ export class ChromiumDriver implements BrowserDriver {
       acceptDownloads: false,
       serviceWorkers: "block",
       locale,
+      ...(resumeStorageState ? { storageState: resumeStorageState as Parameters<Browser["newContext"]>[0] extends { storageState?: infer S } ? S : never } : {}),
     });
     this.context = context;
 
@@ -383,8 +406,15 @@ export class ChromiumDriver implements BrowserDriver {
     });
     this.desktop = new DesktopInput(page);
 
+    if (this.options.runDir) {
+      const storagePath = path.join(this.options.runDir, "storage-state.json");
+      this.storageTimer = setInterval(() => {
+        void this.context?.storageState({ path: storagePath }).catch(() => {});
+      }, 30_000);
+      this.storageTimer.unref?.();
+    }
+    this.cdp = await context.newCDPSession(page);
     if (profile.hasTouch || profile.isMobile) {
-      this.cdp = await context.newCDPSession(page);
       this.touch = new TouchCdpInput(page, this.cdp);
     }
 
@@ -499,10 +529,27 @@ export class ChromiumDriver implements BrowserDriver {
     const viewportCss = page.viewportSize() ?? this.options.profile.viewport;
     const pngBuffer = await raceAbort(page.screenshot({ type: "png", scale: "css" }), signal);
     this.latestFramePng = pngBuffer;
+    let webpBuffer: Buffer | undefined;
+    if (this.cdp) {
+      try {
+        const res = await raceAbort(
+          this.cdp.send("Page.captureScreenshot", {
+            format: "webp",
+            quality: 58,
+            optimizeForSpeed: true,
+          }) as Promise<{ data: string }>,
+          signal,
+        );
+        if (res?.data) webpBuffer = Buffer.from(res.data, "base64");
+      } catch {
+        /* fallback to JPEG thumbnail */
+      }
+    }
     const saved = this.screenshots.savePng(pngBuffer, {
       observationId,
       seq: this.seq,
       critical: options.critical,
+      webpBuffer,
     });
     const webglLost = await raceAbort(
       page
@@ -644,14 +691,34 @@ export class ChromiumDriver implements BrowserDriver {
     await this.touch?.release().catch(() => {});
   }
 
+  async pauseExecution(paused: boolean): Promise<void> {
+    if (!this.cdp || !this.page || this.page.isClosed()) return;
+    try {
+      await this.cdp.send("Emulation.setScriptExecutionDisabled", { value: paused });
+    } catch {
+      /* ignore if CDP session closed or unsupported */
+    }
+  }
+
   async close(): Promise<void> {
     if (this.perfTimer) {
       clearInterval(this.perfTimer);
       this.perfTimer = null;
     }
+    if (this.storageTimer) {
+      clearInterval(this.storageTimer);
+      this.storageTimer = null;
+    }
     await this.releaseInputs().catch(() => {});
     const context = this.context;
     const browser = this.browser;
+    if (context && this.options.runDir) {
+      try {
+        await context.storageState({ path: path.join(this.options.runDir, "storage-state.json") });
+      } catch {
+        /* ignore storageState errors during shutdown */
+      }
+    }
     this.page = null;
     this.context = null;
     this.browser = null;

@@ -67,10 +67,12 @@ function mapProposedFinding(pf: ModelProposedFinding, ctx: PolicyContext): Propo
 export class ExplorePolicy implements PlayPolicy {
   readonly name = "explore";
   readonly wantsImage: boolean;
-  private readonly stuck = new StuckDetector({ noChangeThreshold: 3, loopThreshold: 3 });
+  private readonly stuck = new StuckDetector({ noChangeThreshold: 6, loopThreshold: 4 });
+  private consecutiveWaits = 0;
   private readonly maxPlanActions: number;
   private readonly screenshotMaxBytes: number;
   private readonly observationMode?: ObservationMode;
+  private recentScreenshots: string[] = [];
 
   constructor(private readonly options: ExplorePolicyOptions) {
     this.wantsImage = options.provider.wantsImage === true;
@@ -102,49 +104,53 @@ export class ExplorePolicy implements PlayPolicy {
   }
 
   async decide(ctx: PolicyContext, signal?: AbortSignal): Promise<PolicyDecision> {
-    const stuckState = this.stuck.record(
-      {
-        visualHash: ctx.observation.visualHash,
-        visualHashMasked: ctx.observation.visualHashMasked ?? null,
-      },
-      ctx.memory.lastActionSignature,
-      ctx.allowReload,
-    );
+    const isWaitAction =
+      typeof ctx.memory.lastActionSignature === "string" &&
+      ctx.memory.lastActionSignature.startsWith("wait:");
+    if (isWaitAction) this.consecutiveWaits++;
+    else this.consecutiveWaits = 0;
 
-    if (stuckState.stuck) {
-      if (stuckState.recovery === "alternative_input") {
-        return {
-          plan: [
-            {
-              spec: { kind: "press", key: "Enter", durationMs: 80 },
-              description: "stuck recovery: alternative input (Enter)",
-            },
-          ],
-          note: `stuck:${stuckState.reason}`,
-          source: "explore",
-          modelUsage: { modelCalls: 0 },
-        };
+    let recoveryHint: string | null = null;
+    if (!isWaitAction || this.consecutiveWaits >= 3) {
+      const stuckState = this.stuck.record(
+        {
+          visualHash: ctx.observation.visualHash,
+          visualHashMasked: ctx.observation.visualHashMasked ?? null,
+        },
+        ctx.memory.lastActionSignature,
+        ctx.allowReload,
+      );
+
+      if (stuckState.stuck) {
+        if (stuckState.recovery === "alternative_input") {
+          recoveryHint =
+            "RECOVERY: Recent actions caused no visual change. Do NOT repeat the same click, drag, or wait. Try a completely different piece, direction, or an on-screen control (Undo, Replay, Reset, or Close).";
+        } else if (stuckState.recovery === "reload") {
+          return {
+            plan: [{ spec: { kind: "reload" }, description: "stuck recovery: reload" }],
+            note: `stuck:${stuckState.reason}`,
+            source: "explore",
+            modelUsage: { modelCalls: 0 },
+          };
+        } else {
+          return {
+            plan: [],
+            done: true,
+            stuck: true,
+            note: `stuck:${stuckState.reason}`,
+            source: "explore",
+            modelUsage: { modelCalls: 0 },
+          };
+        }
       }
-      if (stuckState.recovery === "reload") {
-        return {
-          plan: [{ spec: { kind: "reload" }, description: "stuck recovery: reload" }],
-          note: `stuck:${stuckState.reason}`,
-          source: "explore",
-          modelUsage: { modelCalls: 0 },
-        };
-      }
-      return {
-        plan: [],
-        done: true,
-        stuck: true,
-        note: `stuck:${stuckState.reason}`,
-        source: "explore",
-        modelUsage: { modelCalls: 0 },
-      };
     }
 
     const mode: ObservationMode = this.observationMode ?? ctx.observationMode ?? "visual-only";
     const screenshotDataUrl = this.wantsImage ? this.readScreenshotDataUrl(ctx) : null;
+    if (screenshotDataUrl) {
+      this.recentScreenshots.push(screenshotDataUrl);
+      this.recentScreenshots = this.recentScreenshots.slice(-3);
+    }
     const visualUnavailable = this.wantsImage && screenshotDataUrl === null;
     const baseFindings: ProposedFinding[] = [];
     if (visualUnavailable) {
@@ -193,10 +199,16 @@ export class ExplorePolicy implements PlayPolicy {
       memory: {
         currentScreen: ctx.memory.currentScreen,
         knownControls: ctx.memory.knownControls,
-        lastSteps: ctx.memory.lastSteps,
+        lastSteps: recoveryHint ? [...ctx.memory.lastSteps, recoveryHint] : ctx.memory.lastSteps,
         findings: ctx.memory.findings,
+        learnedMechanics: ctx.memory.learnedMechanics,
+        levelStrategy: ctx.memory.levelStrategy,
+        levelProgress: ctx.memory.levelProgress,
+        failedMoves: ctx.memory.failedMoves,
       },
       screenshotDataUrl,
+      recentScreenshots: [...this.recentScreenshots],
+      projectAnalysisSummary: ctx.projectAnalysisSummary,
       modelBudget: ctx.modelBudget,
     };
 
@@ -204,6 +216,10 @@ export class ExplorePolicy implements PlayPolicy {
     void wrappedObservation;
 
     const decision: ModelDecision = await this.options.provider.decide(input, signal);
+    for (const key of ["learnedMechanics", "levelStrategy", "levelProgress"] as const) {
+      const value = decision.memoryUpdate?.[key];
+      if (typeof value === "string" && value.trim()) ctx.memory[key] = value.slice(0, 5000);
+    }
 
     const plan: PlannedAction[] = [];
     const rejected: string[] = [];
@@ -222,6 +238,16 @@ export class ExplorePolicy implements PlayPolicy {
         spec,
         description: item.description ? item.description.slice(0, 200) : spec.kind,
       });
+    }
+
+    // Drop redundant trailing/interleaved wait actions when the plan already
+    // contains real gameplay actions; the runner settles briefly after each action.
+    if (plan.length > 1) {
+      const nonWaits = plan.filter((p) => p.spec.kind !== "wait");
+      if (nonWaits.length > 0) {
+        plan.length = 0;
+        plan.push(...nonWaits);
+      }
     }
 
     const usage = {
@@ -260,14 +286,11 @@ export class ExplorePolicy implements PlayPolicy {
       };
     }
     if (lowConfidence && plan.length > 0) {
+      // Execute the first planned action instead of wasting a turn on wait,
+      // while still withholding low-confidence proposed findings.
       return {
-        plan: [
-          {
-            spec: { kind: "wait", durationMs: 250 },
-            description: "low confidence fallback wait",
-          },
-        ],
-        note: withLimitationNote("low_confidence_fallback"),
+        plan: plan.slice(0, 1),
+        note: withLimitationNote(decision.note ?? "low_confidence_single_step"),
         source: "explore",
         confidence: decision.confidence,
         ...(baseFindings.length > 0 ? { findings: baseFindings } : {}),

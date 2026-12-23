@@ -39,6 +39,10 @@ export interface PolicyMemory {
   knownControls: string[];
   /** Last 5 step descriptions. */
   lastSteps: string[];
+  learnedMechanics?: string;
+  levelStrategy?: string;
+  levelProgress?: string;
+  failedMoves?: string[];
   findings: string[];
   stepIndex: number;
   lastActionSignature: string | null;
@@ -90,6 +94,7 @@ export interface PolicyContext {
   currentFrameDataUrl?: string | null;
   /** Global model budget gate forwarded to providers. */
   modelBudget?: ModelBudgetGate;
+  projectAnalysisSummary?: string;
 }
 
 export interface PlayPolicy {

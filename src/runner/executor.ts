@@ -22,7 +22,7 @@ import type { RunSnapshot } from "../contracts/snapshot.js";
 import { isTerminalState } from "../contracts/run.js";
 import { ChromiumDriver } from "../drivers/chromium/chromium-driver.js";
 import { hammingDistance } from "../evidence/screenshots.js";
-import { TimelineRecorder, type FinalizedTimeline } from "../evidence/recorder.js";
+import { TimelineRecorder, readTimelineEventsLenient, type FinalizedTimeline } from "../evidence/recorder.js";
 import {
   UnsafeNavigationError,
   TargetUnreachableError,
@@ -311,7 +311,71 @@ export async function executeRun(input: ExecuteRunInput): Promise<ExecuteRunResu
   });
   const timeline = new TimelineRecorder(runId, runDir);
   const memory: PolicyMemory = emptyMemory(scenario.goal ?? `${scenario.mode} playtest of ${scenario.id}`);
+  let projectAnalysisSummary: string | undefined;
+  try {
+    const analysis = JSON.parse(fs.readFileSync(path.join(dataDir, "projects", `${snapshot.projectId}.analysis.json`), "utf-8")) as Record<string, unknown>;
+    const str = (value: unknown, max: number) => typeof value === "string" && value.trim() ? value.trim().slice(0, max) : undefined;
+    const genre = str(analysis.genre, 120);
+    const summary = str(analysis.summary, 1200);
+    const controls = Array.isArray(analysis.controls) ? analysis.controls.filter((v): v is string => typeof v === "string").slice(0, 20).join(", ").slice(0, 600) : undefined;
+    projectAnalysisSummary = [genre && `Genre: ${genre}`, summary && `Summary: ${summary}`, controls && `Controls: ${controls}`].filter(Boolean).join("\n").slice(0, 2000) || undefined;
+  } catch { /* Analysis is optional. */ }
+  const persistMemory = () => writeFileAtomic(path.join(runDir, "memory.json"), JSON.stringify(memory, null, 2));
   const findings: Finding[] = [];
+  const carriedFindings: Finding[] = [];
+  const flushedFindingIds = new Set<string>();
+  let lastFindingsFlushMs = Date.now();
+  const INTERIM_FINDINGS_FLUSH_MS = 5 * 60_000;
+
+  if (snapshot.resumeFromRunId) {
+    const prevRunDir = path.join(path.dirname(runDir), snapshot.resumeFromRunId);
+    try {
+      const restored = JSON.parse(fs.readFileSync(path.join(prevRunDir, "memory.json"), "utf-8")) as Partial<PolicyMemory>;
+      for (const key of ["learnedMechanics", "levelStrategy", "levelProgress"] as const) if (typeof restored[key] === "string") memory[key] = restored[key]!.slice(0, 5000);
+      memory.lastSteps = Array.isArray(restored.lastSteps) ? restored.lastSteps.filter((s): s is string => typeof s === "string").slice(-20) : memory.lastSteps;
+      memory.failedMoves = Array.isArray(restored.failedMoves) ? restored.failedMoves.filter((s): s is string => typeof s === "string").slice(-15) : [];
+      memory.knownControls = Array.isArray(restored.knownControls) ? restored.knownControls.filter((s): s is string => typeof s === "string") : memory.knownControls;
+    } catch { /* Previous memory is optional. */ }
+    const prevRawTimeline = path.join(prevRunDir, "timeline.jsonl");
+    const prevGzTimeline = path.join(prevRunDir, "timeline.jsonl.gz");
+    const prevTimelinePath = fs.existsSync(prevRawTimeline)
+      ? prevRawTimeline
+      : fs.existsSync(prevGzTimeline)
+        ? prevGzTimeline
+        : null;
+    if (prevTimelinePath) {
+      const prevEvents = readTimelineEventsLenient(prevTimelinePath);
+      if (prevEvents.length > 0) {
+        timeline.seedEvents(prevEvents);
+      }
+    }
+    try {
+      let cursor: string | null = null;
+      do {
+        const page = store.listFindings(snapshot.resumeFromRunId, { limit: 50, cursor });
+        for (const prevFinding of page.findings) {
+          const originTag = `Carried over from ${prevFinding.runId}`;
+          const note = prevFinding.validationNote
+            ? (prevFinding.validationNote.includes("Carried over from ")
+                ? prevFinding.validationNote
+                : `${originTag}. ${prevFinding.validationNote}`)
+            : originTag;
+          const carried: Finding = {
+            ...prevFinding,
+            findingId: newFindingId(),
+            runId,
+            validationNote: note,
+          };
+          store.addFinding(carried, fence);
+          flushedFindingIds.add(carried.findingId);
+          carriedFindings.push(carried);
+        }
+        cursor = page.nextCursor;
+      } while (cursor);
+    } catch {
+      /* ignore if previous run findings cannot be read */
+    }
+  }
   const pendingFailures: Array<{
     finding: Finding;
     signature: string;
@@ -624,7 +688,8 @@ export async function executeRun(input: ExecuteRunInput): Promise<ExecuteRunResu
     observationsCount++;
     let thumbArt: ArtifactRecord | null = null;
     if (obs.screenshotRelPath) {
-      thumbArt = registerFile(obs.screenshotRelPath, "thumbnail", "image/jpeg");
+      const thumbMime = obs.screenshotRelPath.endsWith(".webp") ? "image/webp" : "image/jpeg";
+      thumbArt = registerFile(obs.screenshotRelPath, "thumbnail", thumbMime);
     }
     if (obs.fullPngRelPath) {
       registerFile(obs.fullPngRelPath, "issue_png", "image/png");
@@ -802,6 +867,9 @@ export async function executeRun(input: ExecuteRunInput): Promise<ExecuteRunResu
       return;
     }
 
+    const resumeStoragePath = snapshot.resumeFromRunId
+      ? path.join(path.dirname(runDir), snapshot.resumeFromRunId, "storage-state.json")
+      : undefined;
     driver = new ChromiumDriver({
       runId,
       profile,
@@ -812,6 +880,7 @@ export async function executeRun(input: ExecuteRunInput): Promise<ExecuteRunResu
       perfSampleIntervalMs: preset.perfSampleIntervalMs,
       headless: input.headless ?? true,
       allowReload,
+      storageStatePath: resumeStoragePath,
     });
 
     try {
@@ -870,6 +939,7 @@ export async function executeRun(input: ExecuteRunInput): Promise<ExecuteRunResu
         observationMode: scenario.observationMode,
         currentFrameDataUrl: driver.getLatestFrameDataUrl?.() ?? null,
         modelBudget: { consumeAttempt: () => budget.tryConsumeModelAttempt() },
+        projectAnalysisSummary,
       };
 
       let decision: PolicyDecision;
@@ -945,7 +1015,7 @@ export async function executeRun(input: ExecuteRunInput): Promise<ExecuteRunResu
         const allowed = isActionAllowedByScenario(planned.spec, allowReload);
         if (!allowed.allowed) {
           memory.lastSteps.push(`rejected:${allowed.reason}`);
-          if (memory.lastSteps.length > 5) memory.lastSteps.shift();
+          if (memory.lastSteps.length > 20) memory.lastSteps.shift();
           continue;
         }
 
@@ -1077,11 +1147,6 @@ export async function executeRun(input: ExecuteRunInput): Promise<ExecuteRunResu
         if (dispatched && afterObs) {
           budget.recordAction();
           const desc = planned.description ?? planned.spec.kind;
-          memory.lastSteps.push(desc);
-          if (memory.lastSteps.length > 5) memory.lastSteps.shift();
-          memory.lastActionSignature = actionSignature(planned.spec);
-          memory.stepIndex++;
-          memory.currentScreen = memoryScreen(afterObs);
           const screenChanged = screenFromProbe(beforeObs.probe) !== screenFromProbe(afterObs.probe);
           const hashedChange =
             beforeObs.visualHash && afterObs.visualHash
@@ -1089,6 +1154,15 @@ export async function executeRun(input: ExecuteRunInput): Promise<ExecuteRunResu
               : false;
           const visualChanged =
             beforeObs.visualHash && afterObs.visualHash ? hashedChange : true;
+          const outcomeTag = screenChanged || visualChanged ? "[CHANGED]" : "[NO_CHANGE]";
+          const sig = actionSignature(planned.spec);
+          memory.lastSteps.push(`${outcomeTag} ${sig} — ${desc}`);
+          if (memory.lastSteps.length > 20) memory.lastSteps.shift();
+          if (outcomeTag === "[NO_CHANGE]") memory.failedMoves = [...(memory.failedMoves ?? []), `${sig} — ${desc}`].slice(-15);
+          persistMemory();
+          memory.lastActionSignature = sig;
+          memory.stepIndex++;
+          memory.currentScreen = memoryScreen(afterObs);
           policy.onActionResult?.(
             {
               actionSignature: actionSignature(planned.spec),
@@ -1125,6 +1199,15 @@ export async function executeRun(input: ExecuteRunInput): Promise<ExecuteRunResu
             },
             fence,
           );
+          if (Date.now() - lastFindingsFlushMs >= INTERIM_FINDINGS_FLUSH_MS) {
+            lastFindingsFlushMs = Date.now();
+            for (const f of findings) {
+              if (!flushedFindingIds.has(f.findingId)) {
+                store.addFinding(f, fence);
+                flushedFindingIds.add(f.findingId);
+              }
+            }
+          }
           if (fatalActionError) break outer;
           // Replan after a meaningful state change instead of executing the rest
           // of the old plan against a stale observation.
@@ -1508,8 +1591,13 @@ export async function executeRun(input: ExecuteRunInput): Promise<ExecuteRunResu
       timelineObservationIds,
       observationScreenshotRelPaths,
     });
-    validatedFindings = validation.findings;
-    for (const f of validatedFindings) store.addFinding(f, fence);
+    validatedFindings = [...carriedFindings, ...validation.findings];
+    for (const f of validatedFindings) {
+      if (!flushedFindingIds.has(f.findingId)) {
+        store.addFinding(f, fence);
+        flushedFindingIds.add(f.findingId);
+      }
+    }
 
     const stats = finalDriver?.getStats?.() ?? {
       screenshotsSaved: 0,

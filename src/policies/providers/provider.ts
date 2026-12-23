@@ -26,8 +26,10 @@ export interface BoundedObservationContext {
     probe: unknown;
     viewportCss: { width: number; height: number };
   };
-  memory: Pick<PolicyMemory, "currentScreen" | "knownControls" | "lastSteps" | "findings">;
+  memory: Pick<PolicyMemory, "currentScreen" | "knownControls" | "lastSteps" | "findings"> & Partial<Pick<PolicyMemory, "learnedMechanics" | "levelStrategy" | "levelProgress" | "failedMoves">>;
   screenshotDataUrl: string | null;
+  recentScreenshots?: string[];
+  projectAnalysisSummary?: string;
   /** Global budget gate; providers must call consumeAttempt() before every HTTP request. */
   modelBudget?: ModelBudgetGate;
 }
@@ -53,6 +55,7 @@ export interface ModelDecision {
   note?: string;
   confidence?: number;
   proposedFindings?: ModelProposedFinding[];
+  memoryUpdate?: { learnedMechanics?: string; levelStrategy?: string; levelProgress?: string };
   usage?: {
     modelCalls?: number;
     promptTokens?: number;

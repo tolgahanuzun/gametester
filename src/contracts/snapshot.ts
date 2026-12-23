@@ -32,6 +32,8 @@ export interface RunSnapshot {
   /** Project build version captured at start_run, when the project has recorded builds. */
   buildVersion?: number;
   buildLabel?: string;
+  /** Previous runId whose local browser storageState should be restored when resuming. */
+  resumeFromRunId?: string;
   createdAt: string;
 }
 

@@ -35,6 +35,7 @@ export class TimelineRecorder {
   private fd: number | null = null;
   private seq = 0;
   private readonly startMono = performance.now();
+  private tMsOffset = 0;
   private lastTMs = 0;
   private bytesWritten = 0;
   private readonly maxBytes: number;
@@ -53,9 +54,38 @@ export class TimelineRecorder {
     this.fd = fs.openSync(this.filePath, "a");
   }
 
+  /**
+   * Seed the timeline with events carried over from a previous run on resume.
+   * Preserves original event metadata (including source runId and timestamps)
+   * while re-indexing seq and advancing tMsOffset so new events continue seamlessly.
+   */
+  seedEvents(events: TimelineEvent[]): number {
+    if (this.fd === null) throw new Error("Timeline recorder already finalized");
+    let seeded = 0;
+    for (const prev of events) {
+      const event = { ...prev, seq: this.seq } as TimelineEvent;
+      const line = `${JSON.stringify(event)}\n`;
+      const lineBytes = Buffer.byteLength(line, "utf8");
+      if (this.bytesWritten + lineBytes > this.maxBytes) {
+        this.truncated = true;
+        this.droppedEvents++;
+        continue;
+      }
+      fs.writeSync(this.fd, line);
+      this.bytesWritten += lineBytes;
+      this.seq++;
+      seeded++;
+      if (typeof prev.tMs === "number" && Number.isFinite(prev.tMs) && prev.tMs > this.lastTMs) {
+        this.lastTMs = prev.tMs;
+      }
+    }
+    this.tMsOffset = this.lastTMs;
+    return seeded;
+  }
+
   append(input: TimelineEventInput): TimelineEvent {
     if (this.fd === null) throw new Error("Timeline recorder already finalized");
-    const tMs = Math.max(this.lastTMs, Math.max(0, Math.round(performance.now() - this.startMono)));
+    const tMs = Math.max(this.lastTMs, this.tMsOffset + Math.max(0, Math.round(performance.now() - this.startMono)));
     this.lastTMs = tMs;
     const event = {
       schemaVersion: 1,

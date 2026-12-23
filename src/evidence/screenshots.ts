@@ -113,11 +113,11 @@ export function pixelSampleFromPng(png: PNG): Uint8Array {
   return downsampleGray(gray, png.width, png.height, 32, 32);
 }
 
-/** Downscale RGBA PNG to a JPEG thumbnail (max width 640 by default). */
+/** Downscale RGBA PNG to an optimized JPEG thumbnail (max width 540, quality 52 by default). */
 export function encodeThumbnail(
   png: PNG,
-  maxWidth = 640,
-  quality = 60,
+  maxWidth = 540,
+  quality = 52,
 ): { buffer: Buffer; width: number; height: number } {
   const scale = Math.min(1, maxWidth / png.width);
   const tw = Math.max(1, Math.round(png.width * scale));
@@ -180,7 +180,7 @@ export class ScreenshotManager {
 
   savePng(
     pngBuffer: Buffer,
-    opts: { observationId: string; seq: number; critical?: boolean },
+    opts: { observationId: string; seq: number; critical?: boolean; webpBuffer?: Buffer },
   ): ScreenshotResult {
     const png = PNG.sync.read(pngBuffer);
     const gray = grayFromPng(png);
@@ -209,11 +209,12 @@ export class ScreenshotManager {
     }
 
     const base = `obs_${String(opts.seq).padStart(6, "0")}`;
-    const thumb = encodeThumbnail(png);
-    const thumbRel = `artifacts/${base}_thumb.jpg`;
+    const useWebp = opts.webpBuffer !== undefined && opts.webpBuffer.byteLength > 0;
+    const thumbBuf = useWebp ? opts.webpBuffer! : encodeThumbnail(png).buffer;
+    const thumbRel = useWebp ? `artifacts/${base}_thumb.webp` : `artifacts/${base}_thumb.jpg`;
     const fullRel = `artifacts/${base}_full.png`;
     const fullBytes = critical ? pngBuffer.byteLength : 0;
-    const needed = thumb.buffer.byteLength + fullBytes;
+    const needed = thumbBuf.byteLength + fullBytes;
 
     if (this.totalBytes + needed > this.quotaBytes) {
       this.droppedCount++;
@@ -232,11 +233,11 @@ export class ScreenshotManager {
     }
 
     const thumbPath = safeJoin(this.runDir, thumbRel);
-    writeFileAtomic(thumbPath, thumb.buffer);
+    writeFileAtomic(thumbPath, thumbBuf);
     const savedThumb: SavedImage = {
       relPath: thumbRel,
-      bytes: thumb.buffer.byteLength,
-      sha256: sha256(thumb.buffer),
+      bytes: thumbBuf.byteLength,
+      sha256: sha256(thumbBuf),
     };
     this.totalBytes += savedThumb.bytes;
 
