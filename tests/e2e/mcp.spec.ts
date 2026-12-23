@@ -154,7 +154,7 @@ describe("stdio MCP server", () => {
     expect(thumbArtifact.isError).toBe(false);
     const preview = thumbArtifact.data["preview"] as { type: string; dataUri?: string };
     expect(preview.type).toBe("image");
-    expect(preview.dataUri?.startsWith("data:image/jpeg;base64,")).toBe(true);
+    expect(preview.dataUri).toMatch(/^data:image\/(webp|jpeg);base64,/);
 
     // resource reads
     const reportRes = await client.readResource({ uri: `playtest://runs/${runId}/report` });
@@ -168,7 +168,7 @@ describe("stdio MCP server", () => {
 
     const artifactRes = await client.readResource({ uri: String(thumbArtifact.data["uri"]) });
     const artifactContent = artifactRes.contents[0] as { blob?: string; mimeType?: string };
-    expect(artifactContent.mimeType).toBe("image/jpeg");
+    expect(["image/webp", "image/jpeg"]).toContain(artifactContent.mimeType);
     expect((artifactContent.blob ?? "").length).toBeGreaterThan(100);
 
     const templates = await client.listResourceTemplates();

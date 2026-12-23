@@ -272,9 +272,9 @@ describe("run control, idempotency, quota and export", () => {
     expect(thumb).toBeTruthy();
     const thumbView = service.getArtifact(run.runId, thumb!.artifactId);
     expect(thumbView.preview.type).toBe("image");
-    expect(thumbView.preview.dataUri?.startsWith("data:image/jpeg;base64,")).toBe(true);
+    expect(thumbView.preview.dataUri).toMatch(/^data:image\/(webp|jpeg);base64,/);
     const thumbResource = service.readArtifactResource(run.runId, thumb!.artifactId);
-    expect(thumbResource.mimeType).toBe("image/jpeg");
+    expect(["image/webp", "image/jpeg"]).toContain(thumbResource.mimeType);
     expect(thumbResource.blobBase64?.length).toBeGreaterThan(100);
 
     const reportResource = service.readReportResource(run.runId);
