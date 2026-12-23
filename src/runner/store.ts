@@ -458,6 +458,19 @@ export class RunStore {
     return rows.map(rowToRun);
   }
 
+  listRunsByBatch(batchId: string): Run[] {
+    const rows = this.db
+      .prepare(
+        `SELECT r.*, b.project_id AS project_id, b.target_id AS target_id,
+                b.scenario_id AS scenario_id, b.preset_id AS preset_id
+         FROM runs r JOIN batches b ON b.batch_id = r.batch_id
+         WHERE r.batch_id = ?
+         ORDER BY r.created_at ASC, r.rowid ASC`,
+      )
+      .all(batchId) as Row[];
+    return rows.map(rowToRun);
+  }
+
   updateRun(runId: string, patch: RunPatch, fence?: LeaseFence): Run {
     return this.withTransaction(() => {
       if (fence) this.assertFence(runId, fence);

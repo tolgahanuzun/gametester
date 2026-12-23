@@ -884,9 +884,9 @@ export class PlaytestService {
     running: number;
     queued: number;
     verdict: "passed" | "failed" | "partial" | "inconclusive" | "running";
-    runs: ReturnType<RunStore["listRuns"]>;
+    runs: ReturnType<RunStore["listRunsByBatch"]>;
   } {
-    const runs = this.store.listRuns().filter((r) => r.batchId === batchId);
+    const runs = this.store.listRunsByBatch(batchId);
     if (runs.length === 0) {
       throw new UnknownTargetError(`Unknown batch: ${batchId}`);
     }
@@ -932,46 +932,90 @@ export class PlaytestService {
   }
 
   exportRunAsRoute(runId: string): {
-    version: 1;
-    name: string;
+    route: { version: 1; steps: RouteStep[] };
     sourceRunId: string;
-    steps: RouteStep[];
+    skippedActionIds: string[];
   } {
-    const run = this.getRun(runId);
-    const snap = this.store.getRunSnapshot(runId);
+    this.getRun(runId);
     const dir = this.runDir(runId);
     const rawPath = path.join(dir, "timeline.jsonl");
     const gzPath = path.join(dir, "timeline.jsonl.gz");
     const timelinePath = fs.existsSync(rawPath) ? rawPath : fs.existsSync(gzPath) ? gzPath : null;
-    const steps: RouteStep[] = [];
-    if (timelinePath) {
-      const content = timelinePath.endsWith(".gz")
-        ? zlib.gunzipSync(fs.readFileSync(timelinePath)).toString("utf-8")
-        : fs.readFileSync(timelinePath, "utf-8");
-      for (const line of content.split(/\r?\n/)) {
-        const trimmed = line.trim();
-        if (!trimmed) continue;
-        try {
-          const ev = JSON.parse(trimmed) as { type?: string; action?: unknown; description?: string };
-          if (ev.type === "action.executed" && ev.action && typeof ev.action === "object") {
-            const candidate = {
-              action: ev.action,
-              ...(typeof ev.description === "string" && ev.description ? { description: ev.description } : {}),
-            };
-            const parsed = RouteSchema.shape.steps.element.safeParse(candidate);
-            if (parsed.success) steps.push(parsed.data);
-          }
-        } catch {
-          /* skip malformed line */
+    if (!timelinePath) {
+      throw new InvalidInputError(`No timeline found for run ${runId}`);
+    }
+    const content = timelinePath.endsWith(".gz")
+      ? zlib.gunzipSync(fs.readFileSync(timelinePath)).toString("utf-8")
+      : fs.readFileSync(timelinePath, "utf-8");
+    const intents = new Map<string, { input: unknown; description?: string }>();
+    const intentOrder: string[] = [];
+    const results = new Map<
+      string,
+      { dispatched: boolean; error?: string | null; postcondition?: { ok: boolean; detail: string } | null }
+    >();
+    for (const line of content.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      try {
+        const ev = JSON.parse(trimmed) as {
+          type?: string;
+          actionId?: unknown;
+          input?: unknown;
+          description?: unknown;
+          dispatched?: unknown;
+          error?: unknown;
+          postcondition?: unknown;
+        };
+        if (ev.type === "action.intent" && typeof ev.actionId === "string") {
+          if (!intents.has(ev.actionId)) intentOrder.push(ev.actionId);
+          intents.set(ev.actionId, {
+            input: ev.input,
+            ...(typeof ev.description === "string" && ev.description ? { description: ev.description } : {}),
+          });
+        } else if (ev.type === "action.result" && typeof ev.actionId === "string") {
+          results.set(ev.actionId, {
+            dispatched: ev.dispatched === true,
+            error: typeof ev.error === "string" ? ev.error : null,
+            postcondition:
+              ev.postcondition && typeof ev.postcondition === "object"
+                ? (ev.postcondition as { ok: boolean; detail: string })
+                : null,
+          });
         }
+      } catch {
+        /* skip malformed line */
       }
     }
-    return {
-      version: 1,
-      name: `${snap?.scenario.id ?? run.scenarioId} (recorded)`,
-      sourceRunId: runId,
-      steps,
-    };
+    const steps: RouteStep[] = [];
+    const skippedActionIds: string[] = [];
+    for (const actionId of intentOrder) {
+      const intent = intents.get(actionId)!;
+      const result = results.get(actionId);
+      if (
+        !result ||
+        !result.dispatched ||
+        Boolean(result.error) ||
+        (result.postcondition !== null && result.postcondition !== undefined && !result.postcondition.ok)
+      ) {
+        skippedActionIds.push(actionId);
+        continue;
+      }
+      const candidate = {
+        action: intent.input,
+        ...(intent.description ? { description: intent.description } : {}),
+      };
+      const parsed = RouteSchema.shape.steps.element.safeParse(candidate);
+      if (parsed.success) {
+        steps.push(parsed.data);
+      } else {
+        skippedActionIds.push(actionId);
+      }
+    }
+    if (steps.length === 0) {
+      throw new InvalidInputError(`Run ${runId} has no valid completed actions to export as a route`);
+    }
+    const route = RouteSchema.parse({ version: 1, steps });
+    return { route, sourceRunId: runId, skippedActionIds };
   }
 
   toolVersion(): string {
