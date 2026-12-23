@@ -1181,6 +1181,70 @@ export async function startUiServer(options: UiServerOptions = {}): Promise<UiSe
         }
       }
 
+      // /api/batches..., /api/projects/:id/plans, /api/plans/:id/run, /api/projects/:id/coverage
+      if (segments[1] === "batches" && segments[2]) {
+        const batchId = segments[2];
+        if (segments.length === 3 && method === "GET") {
+          sendJson(res, 200, service.getBatchSummary(batchId));
+          return;
+        }
+        if (segments.length === 4 && segments[3] === "rerun-failed" && method === "POST") {
+          sendJson(res, 201, service.rerunFailedInBatch(batchId));
+          return;
+        }
+        if (segments.length === 4 && segments[3] === "report" && method === "GET") {
+          sendJson(res, 200, service.exportBatchMarkdown(batchId));
+          return;
+        }
+      }
+
+      if (segments[1] === "projects" && segments[2] && segments.length === 4 && segments[3] === "plans") {
+        const projectId = segments[2];
+        if (method === "GET") {
+          sendJson(res, 200, { plans: service.listTestPlans(projectId) });
+          return;
+        }
+        if (method === "POST") {
+          const body = (await readJsonBody(req)) as {
+            planId?: string;
+            name?: string;
+            workflow?: "quick_check" | "regression" | "ai_explore";
+            config?: Record<string, unknown>;
+          };
+          if (!body || typeof body.name !== "string" || !body.name.trim()) {
+            throw new UiHttpError(400, "invalid_input", "Plan name is required");
+          }
+          const wf = body.workflow === "regression" || body.workflow === "ai_explore" ? body.workflow : "quick_check";
+          const saved = service.saveTestPlan({
+            planId: typeof body.planId === "string" ? body.planId : undefined,
+            projectId,
+            name: body.name.trim(),
+            workflow: wf,
+            config: body.config && typeof body.config === "object" ? body.config : {},
+          });
+          sendJson(res, 201, { plan: saved });
+          return;
+        }
+      }
+
+      if (segments[1] === "plans" && segments[2] && segments.length === 4 && segments[3] === "run" && method === "POST") {
+        const result = service.runTestPlan(segments[2]);
+        sendJson(res, result.created ? 201 : 200, {
+          batchId: result.batchId,
+          runs: result.runs,
+          planVersion: result.planVersion,
+          workflow: result.workflow,
+          workerAvailable: service.store.hasLiveWorker(),
+        });
+        return;
+      }
+
+      if (segments[1] === "projects" && segments[2] && segments.length === 4 && segments[3] === "coverage" && method === "GET") {
+        const buildDigest = url.searchParams.get("buildDigest") ?? undefined;
+        sendJson(res, 200, { records: service.store.listCoverageRecords(segments[2], buildDigest) });
+        return;
+      }
+
       // /api/runs...
       if (segments[1] === "runs") {
         if (segments.length === 2) {
@@ -1292,6 +1356,10 @@ export async function startUiServer(options: UiServerOptions = {}): Promise<UiSe
             const events = service.getTimeline(runId, afterSeq);
             const lastSeq = events.length > 0 ? events[events.length - 1]!.seq : afterSeq;
             sendJson(res, 200, { events, lastSeq });
+            return;
+          }
+          if (segments.length === 4 && segments[3] === "route" && method === "GET") {
+            sendJson(res, 200, service.exportRunAsRoute(runId));
             return;
           }
           if (segments.length === 4 && segments[3] === "archive" && method === "GET") {

@@ -11,7 +11,7 @@ afterEach(() => {
 });
 
 describe("MCP tool contract", () => {
-  it("exposes exactly the 8 typed tools", () => {
+  it("exposes the typed MCP tools", () => {
     expect(TOOL_DEFINITIONS.map((t) => t.name)).toEqual([
       "list_projects",
       "describe_project",
@@ -21,6 +21,12 @@ describe("MCP tool contract", () => {
       "get_artifact",
       "cancel_run",
       "export_report",
+      "get_batch_summary",
+      "rerun_failed_in_batch",
+      "list_test_plans",
+      "run_test_plan",
+      "export_run_route",
+      "list_coverage_records",
     ]);
     for (const tool of TOOL_DEFINITIONS) {
       expect(tool.description.length).toBeGreaterThan(10);

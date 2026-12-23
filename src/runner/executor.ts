@@ -1778,6 +1778,27 @@ export async function executeRun(input: ExecuteRunInput): Promise<ExecuteRunResu
       },
       fence,
     );
+    try {
+      const covStatus: "passed" | "failed" | "partial" | "cancelled" | "stale" =
+        state === "cancelled"
+          ? "cancelled"
+          : verdict === "passed"
+            ? "passed"
+            : verdict === "failed"
+              ? "failed"
+              : "partial";
+      store.upsertCoverageRecord({
+        projectId: snapshot.projectId,
+        buildDigest: snapshot.buildDigest ?? "url",
+        scenarioId: snapshot.scenario.id,
+        deviceProfile: snapshot.profile.id,
+        status: covStatus,
+        runId,
+        durationMs: elapsedWallMs,
+      });
+    } catch {
+      /* coverage recording is best-effort and must not fail a finalized run */
+    }
   } catch (err) {
     thrown = thrown ?? err;
     try {

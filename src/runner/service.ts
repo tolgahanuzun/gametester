@@ -1018,6 +1018,190 @@ export class PlaytestService {
     return { route, sourceRunId: runId, skippedActionIds };
   }
 
+  saveTestPlan(input: {
+    planId?: string;
+    projectId: string;
+    name: string;
+    workflow: "quick_check" | "regression" | "ai_explore";
+    config: Record<string, unknown>;
+  }) {
+    return this.store.saveTestPlan(input);
+  }
+
+  getTestPlan(planId: string) {
+    const plan = this.store.getTestPlan(planId);
+    if (!plan) throw new UnknownTargetError(`Unknown test plan: ${planId}`);
+    return plan;
+  }
+
+  listTestPlans(projectId: string) {
+    return this.store.listTestPlans(projectId);
+  }
+
+  runTestPlan(
+    planId: string,
+    opts: { requireLiveWorker?: boolean; idempotencyKey?: string } = {},
+  ): StartRunBatchResult & { planVersion: number; workflow: string } {
+    const plan = this.getTestPlan(planId);
+    const cfg = plan.config as {
+      scenarioId?: string;
+      profileIds?: string[];
+      presetId?: string;
+      goal?: string;
+      durationMinutes?: number;
+    };
+    if (!cfg.scenarioId || typeof cfg.scenarioId !== "string") {
+      throw new InvalidInputError(`Test plan ${planId} is missing config.scenarioId`);
+    }
+    const result = this.startRunBatch(
+      {
+        projectId: plan.projectId,
+        scenarioId: cfg.scenarioId,
+        profileIds: Array.isArray(cfg.profileIds) && cfg.profileIds.length > 0 ? cfg.profileIds : undefined,
+        presetId: typeof cfg.presetId === "string" ? cfg.presetId : undefined,
+        goal: typeof cfg.goal === "string" ? cfg.goal : undefined,
+        durationMinutes: typeof cfg.durationMinutes === "number" ? cfg.durationMinutes : undefined,
+        idempotencyKey: opts.idempotencyKey,
+      },
+      { requireLiveWorker: opts.requireLiveWorker },
+    );
+    return { ...result, planVersion: plan.version, workflow: plan.workflow };
+  }
+
+  rerunFailedInBatch(batchId: string): {
+    sourceBatchId: string;
+    newBatchId: string;
+    rerunCount: number;
+    skippedPassedCount: number;
+    runs: ReturnType<RunStore["listRunsByBatch"]>;
+  } {
+    const summary = this.getBatchSummary(batchId);
+    const toRerun = summary.runs.filter(
+      (r) => isTerminalState(r.state) && r.verdict !== "passed",
+    );
+    if (toRerun.length === 0) {
+      return {
+        sourceBatchId: batchId,
+        newBatchId: batchId,
+        rerunCount: 0,
+        skippedPassedCount: summary.passed,
+        runs: [],
+      };
+    }
+    const first = toRerun[0]!;
+    const result = this.startRunBatch({
+      projectId: first.projectId,
+      scenarioId: first.scenarioId,
+      presetId: first.presetId,
+      profileIds: [...new Set(toRerun.map((r) => r.profileId))],
+    });
+    return {
+      sourceBatchId: batchId,
+      newBatchId: result.batchId,
+      rerunCount: result.runs.length,
+      skippedPassedCount: summary.passed,
+      runs: result.runs,
+    };
+  }
+
+  exportBatchMarkdown(batchId: string): {
+    batchId: string;
+    verdict: string;
+    markdown: string;
+  } {
+    const summary = this.getBatchSummary(batchId);
+    const lines: string[] = [
+      `# Batch Report: \`${summary.batchId}\``,
+      "",
+      `- **Overall verdict:** \`${summary.verdict}\``,
+      `- **Runs:** ${summary.total} (passed: ${summary.passed}, failed: ${summary.failed}, partial: ${summary.partial}, cancelled: ${summary.cancelled}, inconclusive: ${summary.inconclusive}, active: ${summary.running + summary.queued})`,
+      "",
+      "| Run ID | Profile | Scenario | State | Verdict | Duration (ms) | Findings |",
+      "|---|---|---|---|---|---:|---:|",
+    ];
+    for (const r of summary.runs) {
+      const findings = this.store.countFindings(r.runId);
+      lines.push(
+        `| \`${r.runId}\` | ${r.profileId} | ${r.scenarioId} | ${r.state} | ${r.verdict ?? "—"} | ${r.elapsedWallMs} | ${findings} |`,
+      );
+    }
+    lines.push("");
+    return { batchId: summary.batchId, verdict: summary.verdict, markdown: lines.join("\n") };
+  }
+
+  selectRegressionSuite(input: {
+    projectId: string;
+    buildDigest: string;
+    baselineDigest?: string | null;
+    scenarios: Array<{ id: string; tags?: string[] }>;
+    changedTags?: string[];
+    sharedEngineChanged?: boolean;
+  }): {
+    mode: "affected" | "full";
+    reason: string;
+    selectedScenarioIds: string[];
+    skippedScenarioIds: string[];
+  } {
+    const allIds = input.scenarios.map((s) => s.id);
+    if (!input.baselineDigest || input.sharedEngineChanged) {
+      return {
+        mode: "full",
+        reason: input.sharedEngineChanged
+          ? "Shared engine or control change detected; expanding to full regression"
+          : "No baseline build digest available; running full regression",
+        selectedScenarioIds: allIds,
+        skippedScenarioIds: [],
+      };
+    }
+    const baselineCoverage = this.store.listCoverageRecords(input.projectId, input.baselineDigest);
+    if (baselineCoverage.length === 0) {
+      return {
+        mode: "full",
+        reason: "Baseline build has no coverage records; running full regression",
+        selectedScenarioIds: allIds,
+        skippedScenarioIds: [],
+      };
+    }
+    const changedTagSet = new Set(input.changedTags ?? []);
+    if (changedTagSet.size === 0) {
+      return {
+        mode: "full",
+        reason: "Change scope is unspecified; falling back to full regression",
+        selectedScenarioIds: allIds,
+        skippedScenarioIds: [],
+      };
+    }
+    const failedInBaseline = new Set(
+      baselineCoverage
+        .filter((c) => c.status === "failed" || c.status === "partial" || c.status === "stale")
+        .map((c) => c.scenarioId),
+    );
+    const selected: string[] = [];
+    const skipped: string[] = [];
+    for (const s of input.scenarios) {
+      const hasChangedTag = (s.tags ?? []).some((t) => changedTagSet.has(t));
+      if (hasChangedTag || failedInBaseline.has(s.id)) {
+        selected.push(s.id);
+      } else {
+        skipped.push(s.id);
+      }
+    }
+    if (selected.length === 0) {
+      return {
+        mode: "full",
+        reason: "No scenarios matched changed tags; falling back to full regression to avoid false confidence",
+        selectedScenarioIds: allIds,
+        skippedScenarioIds: [],
+      };
+    }
+    return {
+      mode: "affected",
+      reason: `Selected ${selected.length}/${allIds.length} scenarios matching changed tags or prior failures`,
+      selectedScenarioIds: selected,
+      skippedScenarioIds: skipped,
+    };
+  }
+
   toolVersion(): string {
     return TOOL_VERSION;
   }

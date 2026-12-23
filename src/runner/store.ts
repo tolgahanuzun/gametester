@@ -246,11 +246,203 @@ export class RunStore {
         started_at TEXT NOT NULL,
         heartbeat_at TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS test_plans (
+        plan_id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        version INTEGER NOT NULL DEFAULT 1,
+        name TEXT NOT NULL,
+        workflow TEXT NOT NULL,
+        config_json TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS coverage_records (
+        coverage_id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        build_digest TEXT NOT NULL,
+        scenario_id TEXT NOT NULL,
+        level_id TEXT NOT NULL DEFAULT '',
+        device_profile TEXT NOT NULL,
+        status TEXT NOT NULL,
+        run_id TEXT,
+        duration_ms INTEGER,
+        recorded_at TEXT NOT NULL,
+        UNIQUE(project_id, build_digest, scenario_id, level_id, device_profile)
+      );
       CREATE INDEX IF NOT EXISTS idx_runs_state ON runs(state);
       CREATE INDEX IF NOT EXISTS idx_runs_profile_state ON runs(profile_id, state);
       CREATE INDEX IF NOT EXISTS idx_findings_run ON findings(run_id);
       CREATE INDEX IF NOT EXISTS idx_artifacts_run ON artifacts(run_id);
+      CREATE INDEX IF NOT EXISTS idx_test_plans_project ON test_plans(project_id);
+      CREATE INDEX IF NOT EXISTS idx_coverage_project_build ON coverage_records(project_id, build_digest);
     `);
+  }
+
+  saveTestPlan(input: {
+    planId?: string;
+    projectId: string;
+    name: string;
+    workflow: "quick_check" | "regression" | "ai_explore";
+    config: Record<string, unknown>;
+  }): {
+    planId: string;
+    projectId: string;
+    version: number;
+    name: string;
+    workflow: "quick_check" | "regression" | "ai_explore";
+    config: Record<string, unknown>;
+    createdAt: string;
+    updatedAt: string;
+  } {
+    return this.withTransaction(() => {
+      const now = new Date().toISOString();
+      const existing = input.planId ? this.getTestPlan(input.planId) : null;
+      const planId = existing?.planId ?? input.planId ?? newId("pln");
+      const version = existing ? existing.version + 1 : 1;
+      const createdAt = existing?.createdAt ?? now;
+      const configJson = JSON.stringify(input.config);
+      if (existing) {
+        this.db
+          .prepare(
+            `UPDATE test_plans SET version = ?, name = ?, workflow = ?, config_json = ?, updated_at = ?
+             WHERE plan_id = ?`,
+          )
+          .run(version, input.name, input.workflow, configJson, now, planId);
+      } else {
+        this.db
+          .prepare(
+            `INSERT INTO test_plans (plan_id, project_id, version, name, workflow, config_json, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+          )
+          .run(planId, input.projectId, version, input.name, input.workflow, configJson, createdAt, now);
+      }
+      return {
+        planId,
+        projectId: input.projectId,
+        version,
+        name: input.name,
+        workflow: input.workflow,
+        config: input.config,
+        createdAt,
+        updatedAt: now,
+      };
+    });
+  }
+
+  getTestPlan(planId: string): {
+    planId: string;
+    projectId: string;
+    version: number;
+    name: string;
+    workflow: "quick_check" | "regression" | "ai_explore";
+    config: Record<string, unknown>;
+    createdAt: string;
+    updatedAt: string;
+  } | null {
+    const row = this.db.prepare("SELECT * FROM test_plans WHERE plan_id = ?").get(planId) as Row | undefined;
+    if (!row) return null;
+    return {
+      planId: str(row["plan_id"]),
+      projectId: str(row["project_id"]),
+      version: num(row["version"]),
+      name: str(row["name"]),
+      workflow: str(row["workflow"]) as "quick_check" | "regression" | "ai_explore",
+      config: JSON.parse(str(row["config_json"]) || "{}") as Record<string, unknown>,
+      createdAt: str(row["created_at"]),
+      updatedAt: str(row["updated_at"]),
+    };
+  }
+
+  listTestPlans(projectId: string): Array<{
+    planId: string;
+    projectId: string;
+    version: number;
+    name: string;
+    workflow: "quick_check" | "regression" | "ai_explore";
+    config: Record<string, unknown>;
+    createdAt: string;
+    updatedAt: string;
+  }> {
+    const rows = this.db
+      .prepare("SELECT * FROM test_plans WHERE project_id = ? ORDER BY updated_at DESC")
+      .all(projectId) as Row[];
+    return rows.map((row) => ({
+      planId: str(row["plan_id"]),
+      projectId: str(row["project_id"]),
+      version: num(row["version"]),
+      name: str(row["name"]),
+      workflow: str(row["workflow"]) as "quick_check" | "regression" | "ai_explore",
+      config: JSON.parse(str(row["config_json"]) || "{}") as Record<string, unknown>,
+      createdAt: str(row["created_at"]),
+      updatedAt: str(row["updated_at"]),
+    }));
+  }
+
+  upsertCoverageRecord(input: {
+    projectId: string;
+    buildDigest: string;
+    scenarioId: string;
+    levelId?: string;
+    deviceProfile: string;
+    status: "never_tested" | "skipped" | "changed" | "passed" | "failed" | "partial" | "cancelled" | "stale";
+    runId?: string | null;
+    durationMs?: number | null;
+  }): void {
+    const levelId = input.levelId ?? "";
+    const now = new Date().toISOString();
+    const id = newId("cov");
+    this.db
+      .prepare(
+        `INSERT INTO coverage_records (coverage_id, project_id, build_digest, scenario_id, level_id, device_profile, status, run_id, duration_ms, recorded_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(project_id, build_digest, scenario_id, level_id, device_profile)
+         DO UPDATE SET status = excluded.status, run_id = excluded.run_id, duration_ms = excluded.duration_ms, recorded_at = excluded.recorded_at`,
+      )
+      .run(
+        id,
+        input.projectId,
+        input.buildDigest,
+        input.scenarioId,
+        levelId,
+        input.deviceProfile,
+        input.status,
+        input.runId ?? null,
+        input.durationMs ?? null,
+        now,
+      );
+  }
+
+  listCoverageRecords(projectId: string, buildDigest?: string): Array<{
+    coverageId: string;
+    projectId: string;
+    buildDigest: string;
+    scenarioId: string;
+    levelId: string;
+    deviceProfile: string;
+    status: string;
+    runId: string | null;
+    durationMs: number | null;
+    recordedAt: string;
+  }> {
+    const rows = (buildDigest
+      ? this.db
+          .prepare("SELECT * FROM coverage_records WHERE project_id = ? AND build_digest = ? ORDER BY scenario_id ASC, device_profile ASC")
+          .all(projectId, buildDigest)
+      : this.db
+          .prepare("SELECT * FROM coverage_records WHERE project_id = ? ORDER BY recorded_at DESC")
+          .all(projectId)) as Row[];
+    return rows.map((row) => ({
+      coverageId: str(row["coverage_id"]),
+      projectId: str(row["project_id"]),
+      buildDigest: str(row["build_digest"]),
+      scenarioId: str(row["scenario_id"]),
+      levelId: str(row["level_id"]),
+      deviceProfile: str(row["device_profile"]),
+      status: str(row["status"]),
+      runId: strOrNull(row["run_id"]),
+      durationMs: numOrNull(row["duration_ms"]),
+      recordedAt: str(row["recorded_at"]),
+    }));
   }
 
   close(): void {

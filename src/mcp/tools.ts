@@ -110,6 +110,72 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
       additionalProperties: false,
     },
   },
+  {
+    name: "get_batch_summary",
+    description: "Get aggregate summary across all runs in a batch (counts and overall verdict).",
+    inputSchema: {
+      type: "object",
+      properties: { batchId: { type: "string" } },
+      required: ["batchId"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "rerun_failed_in_batch",
+    description: "Re-queue only non-passed terminal runs from a batch into a new linked batch.",
+    inputSchema: {
+      type: "object",
+      properties: { batchId: { type: "string" } },
+      required: ["batchId"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "list_test_plans",
+    description: "List versioned reusable test plans saved for a project.",
+    inputSchema: {
+      type: "object",
+      properties: { projectId: { type: "string" } },
+      required: ["projectId"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "run_test_plan",
+    description: "Queue a batch execution for a saved test plan.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        planId: { type: "string" },
+        idempotencyKey: { type: "string" },
+      },
+      required: ["planId"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "export_run_route",
+    description: "Export successful matched actions from a run as a strict RouteSchema JSON.",
+    inputSchema: {
+      type: "object",
+      properties: { runId: { type: "string" } },
+      required: ["runId"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "list_coverage_records",
+    description: "List persisted build-aware coverage records for a project.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        projectId: { type: "string" },
+        buildDigest: { type: "string" },
+      },
+      required: ["projectId"],
+      additionalProperties: false,
+    },
+  },
 ];
 
 const ListProjectsInput = z.object({}).strict();
@@ -134,6 +200,14 @@ const ListFindingsInput = z
 const GetArtifactInput = z.object({ runId: z.string().min(1), artifactId: z.string().min(1) }).strict();
 const CancelRunInput = z.object({ runId: z.string().min(1) }).strict();
 const ExportReportInput = z.object({ runId: z.string().min(1) }).strict();
+const BatchIdInput = z.object({ batchId: z.string().min(1) }).strict();
+const ListTestPlansInput = z.object({ projectId: z.string().min(1) }).strict();
+const RunTestPlanInput = z
+  .object({ planId: z.string().min(1), idempotencyKey: z.string().min(1).max(128).optional() })
+  .strict();
+const ListCoverageInput = z
+  .object({ projectId: z.string().min(1), buildDigest: z.string().min(1).optional() })
+  .strict();
 
 export function mapErrorToCode(err: unknown): { code: McpErrorCode; message: string } {
   if (err instanceof AppError) return { code: err.code, message: err.message };
@@ -258,6 +332,38 @@ export async function callTool(
           zipSha256: exported.zipSha256,
           artifactId: exported.artifact.artifactId,
         });
+      }
+      case "get_batch_summary": {
+        const input = BatchIdInput.parse(args);
+        return ok(service.getBatchSummary(input.batchId));
+      }
+      case "rerun_failed_in_batch": {
+        const input = BatchIdInput.parse(args);
+        return ok(service.rerunFailedInBatch(input.batchId));
+      }
+      case "list_test_plans": {
+        const input = ListTestPlansInput.parse(args);
+        return ok({ plans: service.listTestPlans(input.projectId) });
+      }
+      case "run_test_plan": {
+        const input = RunTestPlanInput.parse(args);
+        const result = service.runTestPlan(input.planId, {
+          idempotencyKey: input.idempotencyKey ?? undefined,
+        });
+        return ok({
+          batchId: result.batchId,
+          runs: result.runs,
+          planVersion: result.planVersion,
+          workflow: result.workflow,
+        });
+      }
+      case "export_run_route": {
+        const input = ExportReportInput.parse(args);
+        return ok(service.exportRunAsRoute(input.runId));
+      }
+      case "list_coverage_records": {
+        const input = ListCoverageInput.parse(args);
+        return ok({ records: service.store.listCoverageRecords(input.projectId, input.buildDigest) });
       }
       default: {
         throw new InvalidInputError(`Unknown tool: ${name}`);

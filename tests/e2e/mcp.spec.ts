@@ -62,17 +62,23 @@ afterAll(async () => {
 });
 
 describe("stdio MCP server", () => {
-  it("exposes 8 tools and project discovery", async () => {
+  it("exposes tools and project discovery", async () => {
     const tools = await client.listTools();
     expect(tools.tools.map((t) => t.name).sort()).toEqual(
       [
         "cancel_run",
         "describe_project",
         "export_report",
+        "export_run_route",
         "get_artifact",
+        "get_batch_summary",
         "get_run",
+        "list_coverage_records",
         "list_findings",
         "list_projects",
+        "list_test_plans",
+        "rerun_failed_in_batch",
+        "run_test_plan",
         "start_run",
       ].sort(),
     );

@@ -261,6 +261,78 @@ program
   });
 
 program
+  .command("batch <batchId>")
+  .description("Show unified batch summary across all runs")
+  .action((batchId: string) => {
+    const service = new PlaytestService({ dataDir: dataDir() });
+    try {
+      printJson(service.getBatchSummary(batchId));
+    } catch (err) {
+      fail(err);
+    } finally {
+      service.close();
+    }
+  });
+
+program
+  .command("batch-rerun-failed <batchId>")
+  .description("Re-queue only failed/non-passed runs from a batch")
+  .action((batchId: string) => {
+    const service = new PlaytestService({ dataDir: dataDir() });
+    try {
+      printJson(service.rerunFailedInBatch(batchId));
+    } catch (err) {
+      fail(err);
+    } finally {
+      service.close();
+    }
+  });
+
+program
+  .command("batch-report <batchId>")
+  .description("Print the unified Markdown report for a batch")
+  .action((batchId: string) => {
+    const service = new PlaytestService({ dataDir: dataDir() });
+    try {
+      const report = service.exportBatchMarkdown(batchId);
+      process.stdout.write(report.markdown);
+    } catch (err) {
+      fail(err);
+    } finally {
+      service.close();
+    }
+  });
+
+program
+  .command("route-export <runId>")
+  .description("Export a recorded run's successful actions as a RouteSchema JSON")
+  .action((runId: string) => {
+    const service = new PlaytestService({ dataDir: dataDir() });
+    try {
+      printJson(service.exportRunAsRoute(runId));
+    } catch (err) {
+      fail(err);
+    } finally {
+      service.close();
+    }
+  });
+
+program
+  .command("coverage <projectId>")
+  .description("List persisted build-aware coverage records for a project")
+  .option("--build-digest <digest>", "Filter by build digest")
+  .action((projectId: string, opts: { buildDigest?: string }) => {
+    const service = new PlaytestService({ dataDir: dataDir() });
+    try {
+      printJson({ records: service.store.listCoverageRecords(projectId, opts.buildDigest) });
+    } catch (err) {
+      fail(err);
+    } finally {
+      service.close();
+    }
+  });
+
+program
   .command("worker")
   .description("Manage the durable worker")
   .command("start")
@@ -268,6 +340,7 @@ program
   .option("--once", "Process at most one queued run then exit", false)
   .option("--poll-ms <ms>", "Poll interval", "250")
   .option("--lease-ttl-ms <ms>", "Lease TTL", "5000")
+  .option("--concurrency <n>", "Bounded parallel runs (1-4, default 1)", "1")
   .option("--headed", "Run Chromium headed (debug)", false)
   .action(async (opts) => {
     const handle = startWorker({
@@ -275,6 +348,7 @@ program
       once: opts.once === true,
       pollMs: Number(opts.pollMs) || 250,
       leaseTtlMs: Number(opts.leaseTtlMs) || 5000,
+      concurrency: Number(opts.concurrency) || 1,
       headless: !opts.headed,
       log: (line) => process.stderr.write(`[worker] ${line}\n`),
     });
@@ -300,6 +374,7 @@ program
   .option("--host <host>", "Bind host (127.0.0.1, or 0.0.0.0 / private IPv4 with --allow-lan)")
   .option("--allow-lan", "Allow access from the local network (binds 0.0.0.0 by default)", false)
   .option("--with-worker", "Also start the playtest worker in the same process", false)
+  .option("--concurrency <n>", "Bounded parallel runs when --with-worker is enabled (1-4, default 1)", "1")
   .action(async (opts) => {
     const port = Number(opts.port);
     if (!Number.isInteger(port) || port < 0 || port > 65535) {
@@ -316,6 +391,7 @@ program
             once: false,
             pollMs: 250,
             leaseTtlMs: 5000,
+            concurrency: Number(opts.concurrency) || 1,
             headless: true,
             log: (line) => process.stderr.write(`[worker] ${line}\n`),
           })
