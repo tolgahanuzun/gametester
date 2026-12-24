@@ -111,7 +111,7 @@ export const UI_HTML = `<!doctype html>
 </div></div>
 <section class="panel"><div class="panel-body">
 <h2 data-i18n="nw.analysisStep">1. Optional: AI Game Analysis</h2>
-<div class="analysis-actions"><button id="analyze" type="button" disabled data-i18n="nw.analyze">Analyze Game with AI</button></div>
+<div class="analysis-actions"><button id="analyze" type="button" disabled data-i18n="nw.analyze">Analyze Game with AI</button><button id="analyze-refresh" type="button" disabled data-i18n="nw.refresh">Analyze again (ignore cache)</button></div>
 <div id="analysis" aria-live="polite"></div>
 </div></section>
 <section class="panel"><div class="panel-body">

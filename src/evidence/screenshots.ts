@@ -12,6 +12,18 @@ export interface SavedImage {
   sha256: string;
 }
 
+export interface ModelFrame {
+  /** Model-sized JPEG data URL derived from the same captured frame (never persisted). */
+  dataUrl: string;
+  width: number;
+  height: number;
+  scale: number;
+  originalWidth: number;
+  originalHeight: number;
+  /** Normalized [0,1] coordinates map identically to CSS viewport coordinates. */
+  coordinateSpace: "css-viewport";
+}
+
 export interface ScreenshotResult {
   observationId: string;
   visualHash: string;
@@ -24,6 +36,8 @@ export interface ScreenshotResult {
   canonicalRelPath: string | null;
   pixelSample: Uint8Array;
   imagePixels: { width: number; height: number };
+  /** Present only when the caller requested a model-sized frame. */
+  modelFrame: ModelFrame | null;
 }
 
 function grayFromPng(png: PNG): Uint8Array {
@@ -180,7 +194,16 @@ export class ScreenshotManager {
 
   savePng(
     pngBuffer: Buffer,
-    opts: { observationId: string; seq: number; critical?: boolean; webpBuffer?: Buffer },
+    opts: {
+      observationId: string;
+      seq: number;
+      critical?: boolean;
+      webpBuffer?: Buffer;
+      /** Encode a model-sized JPEG from this same decoded frame (max width 960). */
+      includeModelFrame?: boolean;
+      modelFrameMaxWidth?: number;
+      modelFrameQuality?: number;
+    },
   ): ScreenshotResult {
     const png = PNG.sync.read(pngBuffer);
     const gray = grayFromPng(png);
@@ -189,6 +212,23 @@ export class ScreenshotManager {
     const pixelSample = downsampleGray(gray, png.width, png.height, 32, 32);
     const imagePixels = { width: png.width, height: png.height };
     const critical = opts.critical === true;
+    // Model frame is derived from the SAME captured PNG that is hashed/archived,
+    // even when disk dedup or quota drops the archived thumbnail. This keeps
+    // the model's current visual input intact without a second browser capture.
+    const modelFrame: ModelFrame | null = opts.includeModelFrame
+      ? (() => {
+          const frame = encodeThumbnail(png, opts.modelFrameMaxWidth ?? 960, opts.modelFrameQuality ?? 68);
+          return {
+            dataUrl: `data:image/jpeg;base64,${frame.buffer.toString("base64")}`,
+            width: frame.width,
+            height: frame.height,
+            scale: frame.width / png.width,
+            originalWidth: png.width,
+            originalHeight: png.height,
+            coordinateSpace: "css-viewport" as const,
+          };
+        })()
+      : null;
 
     const duplicate =
       !critical && this.lastHash !== null && hammingDistance(this.lastHash, visualHash) <= this.dedupThreshold;
@@ -205,6 +245,7 @@ export class ScreenshotManager {
         canonicalRelPath: this.lastSavedRelPath,
         pixelSample,
         imagePixels,
+        modelFrame,
       };
     }
 
@@ -229,6 +270,7 @@ export class ScreenshotManager {
         canonicalRelPath: null,
         pixelSample,
         imagePixels,
+        modelFrame,
       };
     }
 
@@ -262,6 +304,7 @@ export class ScreenshotManager {
       canonicalRelPath: thumbRel,
       pixelSample,
       imagePixels,
+      modelFrame,
     };
   }
 }

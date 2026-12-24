@@ -35,14 +35,37 @@ export interface ReportMetrics {
   findingsByClass: Record<string, number>;
   perf: PerfSummary | null;
   modelProvider: string | null;
-  modelTokens: { prompt: number; completion: number; costUsd: number | null } | null;
+  modelTokens: {
+    prompt: number;
+    completion: number;
+    costUsd: number | null;
+    cacheRead?: number;
+    costKind?: "actual" | "estimate" | "unknown" | "zero";
+    actualCostUsd?: number | null;
+    estimatedCostUsd?: number | null;
+    unknownCost?: boolean;
+    /** In-flight hard-cap reservations not yet settled. */
+    reservedCostUsd?: number;
+    /** Failed/unsettled attempt reservations retained as possible spend. */
+    unresolvedCostUsd?: number;
+  } | null;
   budgetLimits: {
     maxWallMs: number;
     maxActions: number;
     maxModelCalls: number;
+    maxModelAttempts?: number | null;
+    maxCostUsd?: number | null;
     maxArtifactBytes: number;
     maxIdleMs: number;
   };
+  modelConfig?: {
+    provider: string;
+    model: string | null;
+    source: string;
+    language: string;
+    externalTransferConsent: boolean;
+  } | null;
+  transitionVerification?: string | null;
 }
 
 export interface ReportInput {
@@ -106,7 +129,7 @@ export function renderReport(input: ReportInput): string {
   lines.push("## 1. Status / Build / Profile");
   lines.push("");
   lines.push(`- **Project / Scenario / Target:** ${run.projectId} / ${scenario.id} / ${run.targetId}`);
-  lines.push(`- **Mode:** ${run.mode} | **State:** ${run.state} | **Verdict:** ${run.verdict ?? "null"} | **StopReason:** ${run.stopReason ?? "null"}`);
+  lines.push(`- **Mode:** ${run.mode} | **State:** ${run.state} | **Verdict:** ${run.verdict ?? "null"} | **StopReason:** ${run.stopReason ?? "null"} | **Goal verification:** ${run.goalVerification ?? "legacy/unknown"}`);
   lines.push(`- **Run ID:** \`${run.runId}\` | **Batch:** \`${run.batchId}\``);
   lines.push(`- **Profile:** ${profile.id} — ${profile.viewport.width}×${profile.viewport.height} CSS px, DPR ${profile.deviceScaleFactor}, isMobile=${profile.isMobile}, hasTouch=${profile.hasTouch}`);
   if (profile.isMobile || profile.hasTouch) {
@@ -114,7 +137,10 @@ export function renderReport(input: ReportInput): string {
   }
   lines.push(`- **Target:** ${input.targetType} — ${input.targetUrlRedacted}`);
   lines.push(`- **Build:** ${input.buildDigest ? `SHA-256 \`${input.buildDigest}\`` : "no recorded build manifest (remote URL)"}`);
-  lines.push(`- **Preset:** ${preset.id} (maxWallMs=${preset.maxWallMs}, maxActions=${preset.maxActions}, maxModelCalls=${preset.maxModelCalls}, maxArtifactBytes=${preset.maxArtifactBytes}, maxIdleMs=${preset.maxIdleMs})`);
+  lines.push(`- **Preset:** ${preset.id} (maxWallMs=${preset.maxWallMs}, maxActions=${preset.maxActions}, maxModelCalls=${preset.maxModelCalls}, maxModelAttempts=${preset.maxModelAttempts ?? preset.maxModelCalls}, maxCostUsd=${preset.maxCostUsd ?? "unset"}, maxArtifactBytes=${preset.maxArtifactBytes}, maxIdleMs=${preset.maxIdleMs})`);
+  if (metrics.modelConfig) {
+    lines.push(`- **Frozen model config:** provider=${metrics.modelConfig.provider}, model=${metrics.modelConfig.model ?? "-"}, source=${metrics.modelConfig.source}, language=${metrics.modelConfig.language}, externalTransferConsent=${metrics.modelConfig.externalTransferConsent}`);
+  }
   const usageBits = [
     `**Actions:** ${metrics.actionsCount}`,
     `**Model calls:** ${metrics.modelCallsCount}`,
@@ -133,6 +159,9 @@ export function renderReport(input: ReportInput): string {
   lines.push(`- **Observation mode:** ${scenario.observationMode}`);
   if (scenario.terminalPostcondition) {
     lines.push(`- **Terminal goal verifier:** ${JSON.stringify(scenario.terminalPostcondition)}`);
+  }
+  if (metrics.transitionVerification) {
+    lines.push(`- **Terminal transition check:** ${metrics.transitionVerification}`);
   }
   lines.push(`- **Reload allowed:** ${scenario.allowReload ? "yes" : "no"}`);
   lines.push(`- **Observations:** ${metrics.observations} observation(s) | **Postcondition checks:** ${metrics.postconditionChecks} (failed: ${metrics.postconditionFailures})`);
@@ -172,7 +201,20 @@ export function renderReport(input: ReportInput): string {
     lines.push("- Perf sampling was disabled for this run.");
   }
   if (metrics.modelTokens) {
-    lines.push(`- Model usage: prompt=${metrics.modelTokens.prompt} tokens, completion=${metrics.modelTokens.completion} tokens, costUsd=${metrics.modelTokens.costUsd === null ? "unknown (null)" : metrics.modelTokens.costUsd}`);
+    const mt = metrics.modelTokens;
+    const costDetail = mt.costKind === "actual"
+      ? `actual=${mt.actualCostUsd ?? mt.costUsd}`
+      : mt.costKind === "estimate"
+        ? `estimated=${mt.estimatedCostUsd ?? mt.costUsd}`
+        : mt.costKind === "zero"
+          ? "zero (no external call)"
+          : "unknown (null; not $0)";
+    const costAccounting = [
+      `reservedCostUsd=${mt.reservedCostUsd ?? 0}`,
+      `unresolvedCostUsd=${mt.unresolvedCostUsd ?? 0}`,
+      `unknownCost=${mt.unknownCost === true}`,
+    ].join(", ");
+    lines.push(`- Model usage: prompt=${mt.prompt} tokens, completion=${mt.completion} tokens, cacheRead=${mt.cacheRead ?? 0} tokens, costUsd=${mt.costUsd === null ? "unknown (null)" : mt.costUsd} (${costDetail}; ${costAccounting})`);
   }
   if (metrics.decisionCount !== undefined || metrics.attemptCount !== undefined) {
     lines.push(`- Model budget accounting: decisions=${metrics.decisionCount ?? 0}, httpAttempts=${metrics.attemptCount ?? 0}`);
@@ -201,7 +243,7 @@ export function renderReport(input: ReportInput): string {
   lines.push("- The core runner works without a vision model; in explore mode, a provider failure may mark the run `partial` while preserving browser evidence.");
   lines.push("- The model/policy can only request allowed declarative actions; in-page text is treated as untrusted data.");
   lines.push("- Every finding requires a valid evidence reference from this run; unsupported claims are downgraded to `hypothesis`.");
-  lines.push(`- Budget limits: wall ${preset.maxWallMs} ms, actions ${preset.maxActions}, model calls ${preset.maxModelCalls}, artifact ${preset.maxArtifactBytes} B, idle ${preset.maxIdleMs} ms.`);
+  lines.push(`- Budget limits: wall ${preset.maxWallMs} ms, actions ${preset.maxActions}, model decisions ${preset.maxModelCalls}, provider attempts ${preset.maxModelAttempts ?? preset.maxModelCalls}, cost cap ${preset.maxCostUsd ?? "unset"} USD, artifact ${preset.maxArtifactBytes} B, idle ${preset.maxIdleMs} ms.`);
   lines.push("");
   return lines.join("\n");
 }

@@ -12,6 +12,12 @@ import type { ModelBudgetGate } from "./providers/provider.js";
 export interface PlannedAction {
   spec: ActionSpec;
   postcondition?: Postcondition;
+  /** Exported-route metadata: whether the recorded action changed the frame. */
+  expectedVisualChange?: boolean;
+  /** Reload the page (preserving browser storage) before this recorded step. */
+  reloadBefore?: boolean;
+  /** Recorded offsets from the segment's first observation for virtual-clock replay. */
+  recordedTiming?: { startMs: number; endMs: number };
   description?: string;
   /** Request full-resolution PNG for this action's post-observation. */
   screenshot?: boolean;
@@ -65,6 +71,12 @@ export interface ModelUsage {
   completionTokens?: number;
   cacheReadTokens?: number;
   costUsd?: number | null;
+  /** Serialized request payload bytes (including inline image data), when known. */
+  inputBytes?: number;
+  /** Distinguishes provider-reported (actual) vs price-derived (estimate) vs unknown cost. */
+  costKind?: "actual" | "estimate" | "unknown" | "zero";
+  /** Provider already settled this decision's attempt cost in the run BudgetTracker. */
+  budgetSettled?: boolean;
 }
 
 export interface PolicyDecision {
@@ -90,8 +102,10 @@ export interface PolicyContext {
   remainingActions: number;
   maxActions: number;
   observationMode?: ObservationMode;
-  /** Ephemeral current frame data URL (present even when disk dedup dropped the frame). */
+  /** Ephemeral model-sized current frame data URL (present even when disk dedup dropped the frame). */
   currentFrameDataUrl?: string | null;
+  /** Ephemeral full-resolution fallback frame data URL (used only on explicit fallback). */
+  fullFrameDataUrl?: string | null;
   /** Global model budget gate forwarded to providers. */
   modelBudget?: ModelBudgetGate;
   projectAnalysisSummary?: string;

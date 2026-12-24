@@ -1,9 +1,10 @@
 import fs from "node:fs";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { removeDir, runBuiltCli, runCli, tempDir } from "../helpers.js";
+import { removeDir, runBuiltCli, runCli, spawnCli, tempDir, waitForCondition } from "../helpers.js";
 import { PlaytestService } from "../../src/runner/service.js";
 import { startTestWorker, waitForTerminal, SAMPLE_MANIFEST } from "../helpers.js";
+import { resolveUiBind } from "../../src/ui/server.js";
 
 const dirs: string[] = [];
 afterEach(() => {
@@ -17,6 +18,34 @@ function lastJson(stdout: string): Record<string, unknown> {
 }
 
 describe("CLI contract", () => {
+  it("serves the UI on loopback by default and only enables LAN with an explicit flag", async () => {
+    const pkg = JSON.parse(fs.readFileSync("package.json", "utf-8")) as { scripts?: Record<string, string> };
+    expect(pkg.scripts?.["serve"]).toBeDefined();
+    expect(pkg.scripts?.["serve"]).not.toContain("--allow-lan");
+    expect(resolveUiBind()).toEqual({ host: "127.0.0.1", allowLan: false });
+    expect(resolveUiBind({ allowLan: false })).toEqual({ host: "127.0.0.1", allowLan: false });
+    expect(resolveUiBind({ allowLan: true })).toEqual({ host: "0.0.0.0", allowLan: true });
+    expect(resolveUiBind({ host: "127.0.0.1", allowLan: true })).toEqual({ host: "127.0.0.1", allowLan: true });
+
+    const dir = tempDir("gqa-cli-ui-");
+    dirs.push(dir);
+    const spawned = spawnCli(["--data-dir", dir, "ui", "--port", "0"]);
+    try {
+      await waitForCondition(() => spawned.getStdout().includes("\"url\""), 20000, "CLI UI startup");
+      const info = JSON.parse(spawned.getStdout().trim()) as { url: string; host: string; port: number; lanUrls: string[] };
+      expect(info.host).toBe("127.0.0.1");
+      expect(info.url).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
+      expect(info.port).toBeGreaterThan(0);
+      expect(info.lanUrls).toEqual([]);
+    } finally {
+      spawned.child.kill();
+      await spawned.exited;
+    }
+
+    const rejected = await runCli(["--data-dir", dir, "ui", "--port", "0", "--host", "0.0.0.0"]);
+    expect(rejected.code).not.toBe(0);
+  }, 30000);
+
   it("exposes the gameplay-qa bin with a working shebang on every platform", async () => {
     const pkg = JSON.parse(fs.readFileSync("package.json", "utf-8")) as {
       bin?: Record<string, string>;

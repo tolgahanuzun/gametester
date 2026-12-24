@@ -72,7 +72,8 @@ export class ExplorePolicy implements PlayPolicy {
   private readonly maxPlanActions: number;
   private readonly screenshotMaxBytes: number;
   private readonly observationMode?: ObservationMode;
-  private recentScreenshots: string[] = [];
+  /** Set after invalid/low-confidence decisions to request a full-resolution fallback frame next turn. */
+  private forceFullFrame = false;
 
   constructor(private readonly options: ExplorePolicyOptions) {
     this.wantsImage = options.provider.wantsImage === true;
@@ -81,10 +82,17 @@ export class ExplorePolicy implements PlayPolicy {
     this.observationMode = options.observationMode;
   }
 
-  private readScreenshotDataUrl(ctx: PolicyContext): string | null {
-    // Prefer the ephemeral in-memory frame: it exists even when disk dedup dropped/duplicated it.
+  private readScreenshotDataUrl(ctx: PolicyContext, preferFull: boolean): string | null {
+    // Default: readable model-sized JPEG derived from the same frame as the
+    // archived evidence. On explicit fallback, use the full-resolution frame.
+    if (preferFull && typeof ctx.fullFrameDataUrl === "string" && ctx.fullFrameDataUrl.length > 0) {
+      return ctx.fullFrameDataUrl;
+    }
     if (typeof ctx.currentFrameDataUrl === "string" && ctx.currentFrameDataUrl.length > 0) {
       return ctx.currentFrameDataUrl;
+    }
+    if (typeof ctx.fullFrameDataUrl === "string" && ctx.fullFrameDataUrl.length > 0) {
+      return ctx.fullFrameDataUrl;
     }
     const rel =
       ctx.observation.fullPngRelPath ??
@@ -146,11 +154,9 @@ export class ExplorePolicy implements PlayPolicy {
     }
 
     const mode: ObservationMode = this.observationMode ?? ctx.observationMode ?? "visual-only";
-    const screenshotDataUrl = this.wantsImage ? this.readScreenshotDataUrl(ctx) : null;
-    if (screenshotDataUrl) {
-      this.recentScreenshots.push(screenshotDataUrl);
-      this.recentScreenshots = this.recentScreenshots.slice(-3);
-    }
+    const preferFull = this.forceFullFrame;
+    this.forceFullFrame = false;
+    const screenshotDataUrl = this.wantsImage ? this.readScreenshotDataUrl(ctx, preferFull) : null;
     const visualUnavailable = this.wantsImage && screenshotDataUrl === null;
     const baseFindings: ProposedFinding[] = [];
     if (visualUnavailable) {
@@ -197,18 +203,21 @@ export class ExplorePolicy implements PlayPolicy {
         viewportCss: ctx.observation.viewportCss,
       },
       memory: {
-        currentScreen: ctx.memory.currentScreen,
-        knownControls: ctx.memory.knownControls,
-        lastSteps: recoveryHint ? [...ctx.memory.lastSteps, recoveryHint] : ctx.memory.lastSteps,
-        findings: ctx.memory.findings,
-        learnedMechanics: ctx.memory.learnedMechanics,
-        levelStrategy: ctx.memory.levelStrategy,
-        levelProgress: ctx.memory.levelProgress,
-        failedMoves: ctx.memory.failedMoves,
+        currentScreen: ctx.memory.currentScreen.slice(0, 200),
+        knownControls: ctx.memory.knownControls.slice(0, 8).map((v) => v.slice(0, 100)),
+        lastSteps: (recoveryHint ? [...ctx.memory.lastSteps, recoveryHint] : ctx.memory.lastSteps)
+          .slice(-6)
+          .map((v) => v.slice(0, 180)),
+        findings: ctx.memory.findings.slice(-5).map((v) => String(v).slice(0, 180)),
+        learnedMechanics: ctx.memory.learnedMechanics?.slice(0, 700),
+        levelStrategy: ctx.memory.levelStrategy?.slice(0, 700),
+        levelProgress: ctx.memory.levelProgress?.slice(0, 700),
+        failedMoves: ctx.memory.failedMoves?.slice(-5).map((v) => v.slice(0, 140)),
       },
       screenshotDataUrl,
-      recentScreenshots: [...this.recentScreenshots],
-      projectAnalysisSummary: ctx.projectAnalysisSummary,
+      // Source analysis is only forwarded for explicit source-aware modes;
+      // visual-only gameplay remains strictly black-box.
+      projectAnalysisSummary: mode === "visual-only" ? undefined : ctx.projectAnalysisSummary,
       modelBudget: ctx.modelBudget,
     };
 
@@ -216,6 +225,10 @@ export class ExplorePolicy implements PlayPolicy {
     void wrappedObservation;
 
     const decision: ModelDecision = await this.options.provider.decide(input, signal);
+    if (decision.note === "invalid_model_output" || (typeof decision.confidence === "number" && decision.confidence < 0.25)) {
+      // Ask for full-resolution evidence once when the model output is unclear.
+      this.forceFullFrame = true;
+    }
     for (const key of ["learnedMechanics", "levelStrategy", "levelProgress"] as const) {
       const value = decision.memoryUpdate?.[key];
       if (typeof value === "string" && value.trim()) ctx.memory[key] = value.slice(0, 5000);
@@ -234,10 +247,22 @@ export class ExplorePolicy implements PlayPolicy {
         rejected.push("reload_not_allowed");
         continue;
       }
-      plan.push({
+      const mapped: PlannedAction = {
         spec,
         description: item.description ? item.description.slice(0, 200) : spec.kind,
-      });
+      };
+      if (item.postcondition !== undefined) mapped.postcondition = item.postcondition;
+      plan.push(mapped);
+    }
+    // Safe default: one action per turn. Multi-action sequences are allowed
+    // only while every action except the last carries a host-verifiable guard.
+    if (plan.length > 1) {
+      for (let i = 0; i < plan.length; i++) {
+        if (i < plan.length - 1 && plan[i]!.postcondition === undefined) {
+          plan.length = i + 1;
+          break;
+        }
+      }
     }
 
     // Drop redundant trailing/interleaved wait actions when the plan already
@@ -256,6 +281,8 @@ export class ExplorePolicy implements PlayPolicy {
       completionTokens: decision.usage?.completionTokens,
       cacheReadTokens: decision.usage?.cacheReadTokens,
       costUsd: decision.usage?.costUsd ?? null,
+      inputBytes: decision.usage?.inputBytes,
+      ...(decision.usage?.budgetSettled !== undefined ? { budgetSettled: decision.usage.budgetSettled } : {}),
     };
 
     const proposedFindings: ProposedFinding[] = [];

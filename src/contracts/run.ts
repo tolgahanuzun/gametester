@@ -21,16 +21,37 @@ export type Verdict = z.infer<typeof VerdictSchema>;
 export const STOP_REASONS = [
   "time_limit",
   "goal_completed",
+  /** Exploration ended without an independent terminal game-goal verifier. */
+  "exploration_completed",
   "budget_limit",
+  "cost_limit",
   "unsafe_navigation",
   "harness_error",
   "worker_lost",
   "user_cancel",
   "target_unreachable",
   "stuck_limit",
+  "replay_diverged",
 ] as const;
 export const StopReasonSchema = z.enum(STOP_REASONS);
 export type StopReason = z.infer<typeof StopReasonSchema>;
+
+/**
+ * Independent goal-verification outcome, kept separate from execution state,
+ * stop reason and finding-based verdict.
+ * - not_configured: no independent terminal verifier was defined
+ * - verified_pass: an independent terminal verifier passed
+ * - verified_fail: an independent terminal verifier failed
+ * - not_verified: a verifier existed but could not independently prove the goal
+ */
+export const GOAL_VERIFICATIONS = [
+  "not_configured",
+  "verified_pass",
+  "verified_fail",
+  "not_verified",
+] as const;
+export const GoalVerificationSchema = z.enum(GOAL_VERIFICATIONS);
+export type GoalVerification = z.infer<typeof GoalVerificationSchema>;
 
 export const TERMINAL_STATES: readonly RunState[] = [
   "completed",
@@ -53,6 +74,7 @@ export const RunSchema = z
     state: RunStateSchema,
     verdict: VerdictSchema.nullable(),
     stopReason: StopReasonSchema.nullable(),
+    goalVerification: GoalVerificationSchema.nullable().optional(),
     leaseOwner: z.string().nullable(),
     leaseGeneration: z.number().int().nonnegative(),
     lastCheckpointSeq: z.number().int().nonnegative(),

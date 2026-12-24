@@ -3,9 +3,51 @@ import type {
   Preset,
   Profile,
   RouteStep,
+  RouteStartState,
+  RouteSessionClock,
   Scenario,
   Target,
 } from "./manifest.js";
+
+/**
+ * Effective model configuration frozen at enqueue time. Raw secrets are never
+ * stored here: only the secret-store reference (`secretRef`) is recorded, and
+ * the secret is resolved at execution time against the same identity. Missing
+ * or revoked credentials fail explicitly instead of falling back to another
+ * provider or the mutable Studio defaults.
+ */
+export interface FrozenModelConfig {
+  provider: "fake" | "openai-compat" | "omp";
+  model: string;
+  baseUrl: string;
+  allowExternalModel: boolean;
+  /** External transfer consent resolved at enqueue. */
+  externalTransferConsent: boolean;
+  language: "tr" | "en";
+  timeoutMs: number;
+  maxRetries: number;
+  maxRetryDelayMs: number;
+  contextSize: number | null;
+  inputPrice: number | null;
+  outputPrice: number | null;
+  cacheReadPrice: number | null;
+  /** Secret-store reference only; never the secret value. */
+  secretRef: string | null;
+  /**
+   * Domain-separated SHA-256 fingerprint of the credential value frozen at
+   * enqueue. Never the raw secret. Execution fails closed if the referenced
+   * secret/env value is missing, rotated or otherwise differs.
+   */
+  credentialFingerprint?: string | null;
+  /** Environment variable name for manifest-declared credentials (never a value). */
+  apiKeyEnv: string | null;
+  /** Reasoning effort frozen for OMP-backed decisions, when configured. */
+  thinkingLevel?: string | null;
+  connectionId: string | null;
+  profileId: string | null;
+  analysisEngine: "api" | "pi" | "omp";
+  source: "manifest" | "studio" | "default";
+}
 
 /**
  * Immutable run snapshot captured at start_run time. Workers and crash
@@ -23,6 +65,13 @@ export interface RunSnapshot {
   preset: Preset;
   /** Resolved route steps (inline steps or parsed route file), frozen at start_run. */
   routeSteps: RouteStep[] | null;
+  /** Initial state metadata exported with a recorded route; null for manual routes. */
+  routeStartState?: RouteStartState | null;
+  /** Step indexes that started a resumed page session (replay reloads before them). */
+  routeSessionBoundaries?: number[] | null;
+  routeSessionClocks?: RouteSessionClock[] | null;
+  /** Frozen analysis-cache identity at enqueue (null when no valid cache existed). */
+  analysisCacheKey?: string | null;
   /** SHA-256 of the route file bytes (or canonical inline steps JSON). */
   routeHash: string | null;
   /** Scenario permissions frozen at start_run. */
@@ -34,6 +83,13 @@ export interface RunSnapshot {
   buildLabel?: string;
   /** Previous runId whose local browser storageState should be restored when resuming. */
   resumeFromRunId?: string;
+  /**
+   * Effective model/provider/pricing/consent configuration frozen at enqueue.
+   * Optional for backward compatibility with run snapshots captured before
+   * this field existed; legacy snapshots never re-resolve mutable Studio
+   * settings at execution time.
+   */
+  modelConfig?: FrozenModelConfig;
   createdAt: string;
 }
 

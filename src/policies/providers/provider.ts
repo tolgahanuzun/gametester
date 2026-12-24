@@ -1,12 +1,21 @@
 import type { ActionSpec } from "../../contracts/action.js";
-import type { Observation } from "../../contracts/observation.js";
+import type { Observation, Postcondition } from "../../contracts/observation.js";
 import type { PolicyMemory } from "../policy.js";
 
 export interface ModelBudgetGate {
-  /** Checks the global model budget and records one real HTTP attempt atomically. */
-  consumeAttempt():
-    | { ok: true }
-    | { ok: false; reason: "budget_limit" | "time_limit"; detail: string };
+  /**
+   * Checks the global model budget and records one real request attempt
+   * atomically. Under a hard cost cap the argument is the maximum request cost
+   * reserved before the fetch; the grant echoes the reserved amount.
+   */
+  consumeAttempt(maximumCostUsd?: number):
+    | { ok: true; reservedCostUsd?: number; attemptId?: string }
+    | { ok: false; reason: "budget_limit" | "time_limit" | "cost_limit"; detail: string };
+  /**
+   * Settles one reserved attempt exactly once. `actualCostUsd` is the reported
+   * cost, or null/undefined when usage is missing/unreliable (never assume $0).
+   */
+  settleAttempt?(reservedCostUsd: number | undefined, actualCostUsd: number | null | undefined, attemptId?: string): void;
 }
 
 export interface BoundedObservationContext {
@@ -37,6 +46,8 @@ export interface BoundedObservationContext {
 export interface ModelPlannedAction {
   action: ActionSpec;
   description?: string;
+  /** Optional host-verifiable guard for guarded multi-action exploration sequences. */
+  postcondition?: Postcondition;
 }
 
 export interface ModelProposedFinding {
@@ -62,6 +73,15 @@ export interface ModelDecision {
     completionTokens?: number;
     cacheReadTokens?: number;
     costUsd?: number | null;
+    /** Serialized request payload bytes (including inline image data), when known. */
+    inputBytes?: number;
+    /** Distinguishes provider-reported (actual) vs price-derived (estimate) vs unknown cost. */
+    costKind?: "actual" | "estimate" | "unknown" | "zero";
+    /**
+     * True when the provider already settled this attempt's cost directly with
+     * the budget gate; the runner must not record the cost a second time.
+     */
+    budgetSettled?: boolean;
   };
 }
 

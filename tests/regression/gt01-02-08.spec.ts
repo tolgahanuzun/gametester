@@ -288,7 +288,8 @@ describe("verdict, telemetry and postcondition semantics", () => {
       const started = fakeProject.service.startRun({ projectId: "regproj", scenarioId });
       const run = await waitForTerminal(fakeProject.service, started.run.runId, 45000);
       expect(run.state).toBe("completed");
-      expect(run.stopReason).toBe("goal_completed");
+      expect(run.stopReason).toBe(scenarioId === "explore-zero-impossible" ? "goal_completed" : "exploration_completed");
+      expect(run.goalVerification).toBe(scenarioId === "explore-zero-impossible" ? "verified_fail" : "not_configured");
       expect(run.actionsCount).toBe(0);
       expect(run.verdict).not.toBe("passed");
       expect(run.verdict).toBe("partial");

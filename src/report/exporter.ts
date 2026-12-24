@@ -71,6 +71,7 @@ export function buildManifestJson(input: BuildExportsInput): Record<string, unkn
       state: input.run.state,
       verdict: input.run.verdict,
       stopReason: input.run.stopReason,
+      goalVerification: input.run.goalVerification ?? null,
       startedAt: input.run.startedAt,
       finishedAt: input.run.finishedAt,
       elapsedWallMs: input.run.elapsedWallMs,
@@ -94,6 +95,7 @@ export function buildManifestJson(input: BuildExportsInput): Record<string, unkn
     },
     profile: input.profile,
     preset: input.preset,
+    ...(input.metrics.modelConfig ? { modelConfig: input.metrics.modelConfig } : {}),
     environment: {
       node: process.version,
       platform: process.platform,

@@ -17,8 +17,8 @@ import type {
 } from "../contracts/finding.js";
 import type { Manifest, RouteStep, Scenario } from "../contracts/manifest.js";
 import type { Observation, Postcondition } from "../contracts/observation.js";
-import type { Run, RunState, StopReason, Verdict } from "../contracts/run.js";
-import type { RunSnapshot } from "../contracts/snapshot.js";
+import type { GoalVerification, Run, RunState, StopReason, Verdict } from "../contracts/run.js";
+import type { FrozenModelConfig, RunSnapshot } from "../contracts/snapshot.js";
 import { isTerminalState } from "../contracts/run.js";
 import { ChromiumDriver } from "../drivers/chromium/chromium-driver.js";
 import { hammingDistance } from "../evidence/screenshots.js";
@@ -42,7 +42,12 @@ import { FakeProvider } from "../policies/providers/fake-provider.js";
 import { OpenAICompatProvider, computeCostUsd, type ModelPrices } from "../policies/providers/openai-compat.js";
 import { OmpDecisionProvider } from "../policies/providers/omp-decision.js";
 import { ProviderError, type ModelProvider } from "../policies/providers/provider.js";
-import { loadAgentConfig, resolveEffectiveAgentConfig } from "../security/agent-config-store.js";
+import {
+  FrozenConfigError,
+  frozenConfigFromSnapshot,
+  resolveFrozenCredentials,
+} from "../security/frozen-model-config.js";
+import { evaluateAnalysisCache, readAnalysisCache } from "../security/analysis-cache.js";
 import { ReplayPolicy, SmokePolicy, resolveScenarioSteps } from "../policies/replay-policy.js";
 import { renderReport, type PerfSummary, type ReportMetrics } from "../report/markdown.js";
 import { validateFindings } from "../report/validator.js";
@@ -65,6 +70,8 @@ export interface ExecuteRunInput {
   leaseTtlMs?: number;
   headless?: boolean;
   cancelPollMs?: number;
+  /** Worker-owned cancellation signal for bounded shutdown escalation. */
+  signal?: AbortSignal;
 }
 
 export interface ExecuteRunResult {
@@ -123,62 +130,149 @@ function visualIssuesFromProbe(probe: unknown): Array<{ title: string; descripti
   return out;
 }
 
-function buildProvider(manifest: Manifest, dataDir?: string): ModelProvider {
-  const cfg = manifest.model ?? { provider: "fake" as const };
-  const file = dataDir && path.join(dataDir, "agent-config.json");
-  const rawStudio = file && fs.existsSync(file)
-    ? loadAgentConfig(file, dataDir)
-    : undefined;
-  const studio = rawStudio ? resolveEffectiveAgentConfig(rawStudio, undefined, dataDir) : undefined;
-  const prices = {
-    inputPrice: studio?.inputPrice ?? null,
-    outputPrice: studio?.outputPrice ?? null,
-    cacheReadPrice: studio?.cacheReadPrice ?? null,
-  };
-  if (cfg.provider === "omp") {
-    return new OmpDecisionProvider({
-      language: studio?.language,
-      timeoutMs: cfg.timeoutMs,
-      cwd: dataDir,
-    });
+interface BuiltProvider {
+  provider: ModelProvider;
+  cleanup: () => void;
+}
+
+function isLocalModelEndpoint(raw: string): boolean {
+  try {
+    const url = new URL(raw);
+    return url.hostname === "127.0.0.1" || url.hostname === "localhost" || url.hostname === "::1" || url.hostname === "[::1]";
+  } catch {
+    return false;
   }
-  if (cfg.provider === "fake") {
-    if (studio?.provider === "omp") {
-      return new OmpDecisionProvider({
-        language: studio.language,
-        timeoutMs: studio.timeoutMs,
-        cwd: dataDir,
-      });
+}
+
+/**
+ * Build the model provider strictly from the frozen run snapshot. Mutable
+ * Agent Studio settings are never consulted at execution time, and declared
+ * credentials are resolved against the frozen identity only. Any missing
+ * credential/consent/config fails explicitly instead of switching providers.
+ */
+function buildProvider(
+  frozen: FrozenModelConfig,
+  dataDir: string,
+  maxCostUsd: number | undefined,
+): BuiltProvider {
+  if (frozen.provider === "fake") {
+    return { provider: new FakeProvider(), cleanup: () => {} };
+  }
+  const { apiKey } = resolveFrozenCredentials(frozen, dataDir);
+  if (frozen.provider === "omp") {
+    if (maxCostUsd !== undefined) {
+      throw new FrozenConfigError(
+        "cost_cap_unsupported",
+        "OMP hard cost cap is unsupported: OMP may perform internal retries/extension calls outside GameTester's attempt accounting. Remove maxCostUsd or use openai-compat with known pricing.",
+      );
     }
-    if (studio?.provider === "openai-compat") {
-      return new OpenAICompatProvider({
-        ...studio,
-        apiKey: studio.apiKey || undefined,
-        ...prices,
-      });
+    let cleanup = () => {};
+    const ompEnv: NodeJS.ProcessEnv = {};
+    let model = frozen.model || undefined;
+    if (frozen.baseUrl) {
+      if (!frozen.model) {
+        throw new FrozenConfigError("invalid_config", "OMP Studio connection requires a model id");
+      }
+      if (!isLocalModelEndpoint(frozen.baseUrl) && !(frozen.allowExternalModel && frozen.externalTransferConsent)) {
+        throw new FrozenConfigError(
+          "external_model_not_allowed",
+          "OMP external model endpoint requires explicit allowExternalModel consent",
+        );
+      }
+      const tmpRoot = path.join(dataDir, "tmp");
+      fs.mkdirSync(tmpRoot, { recursive: true, mode: 0o700 });
+      const agentDir = fs.mkdtempSync(path.join(tmpRoot, "omp-decision-"));
+      fs.chmodSync(agentDir, 0o700);
+      cleanup = () => {
+        try {
+          fs.rmSync(agentDir, { recursive: true, force: true });
+        } catch {
+          /* best effort cleanup of private temp dir */
+        }
+      };
+      const modelsJson = {
+        providers: {
+          "game-studio": {
+            name: "GameTester Studio",
+            baseUrl: frozen.baseUrl.replace(/\/+$/, ""),
+            api: "openai-completions",
+            ...(apiKey ? { apiKey } : {}),
+            authHeader: true,
+            models: [
+              {
+                id: frozen.model,
+                name: frozen.model,
+                input: ["text", "image"],
+                contextWindow: frozen.contextSize ?? 128000,
+                maxTokens: 8192,
+              },
+            ],
+          },
+        },
+      };
+      const modelsFile = path.join(agentDir, "models.json");
+      fs.writeFileSync(modelsFile, JSON.stringify(modelsJson, null, 2), { encoding: "utf-8", mode: 0o600 });
+      ompEnv.PI_CODING_AGENT_DIR = agentDir;
+      ompEnv.OMP_AGENT_DIR = agentDir;
+      model = `game-studio/${frozen.model}`;
+    } else if (frozen.secretRef || frozen.apiKeyEnv) {
+      throw new FrozenConfigError(
+        "invalid_config",
+        "OMP credential was frozen but no base URL/model endpoint was frozen with it",
+      );
     }
-    return new FakeProvider();
+    try {
+      return {
+        provider: new OmpDecisionProvider({
+          language: frozen.language,
+          timeoutMs: frozen.timeoutMs,
+          cwd: dataDir,
+          env: ompEnv,
+          model,
+          thinkingLevel: frozen.thinkingLevel ?? undefined,
+        }),
+        cleanup,
+      };
+    } catch (err) {
+      cleanup();
+      throw err;
+    }
   }
-  if (!cfg.baseUrl || !cfg.model) {
-    throw new Error("model.provider=openai-compat requires model.baseUrl and model.model");
+  if (!frozen.baseUrl || !frozen.model) {
+    throw new FrozenConfigError(
+      "invalid_config",
+      "model.provider=openai-compat requires a base URL and model name",
+    );
   }
-  return new OpenAICompatProvider({
-    language: studio?.language,
-    baseUrl: cfg.baseUrl,
-    model: cfg.model,
-    apiKey: cfg.apiKeyEnv ? process.env[cfg.apiKeyEnv] : undefined,
-    allowExternalModel: cfg.allowExternalModel,
-    timeoutMs: cfg.timeoutMs,
-    maxRetries: cfg.maxRetries,
-    maxRetryDelayMs: cfg.maxRetryDelayMs,
-    ...prices,
+  if (!isLocalModelEndpoint(frozen.baseUrl) && !(frozen.allowExternalModel && frozen.externalTransferConsent)) {
+    throw new FrozenConfigError(
+      "external_model_not_allowed",
+      "External model endpoint requires allowExternalModel consent frozen at enqueue time",
+    );
+  }
+  const provider = new OpenAICompatProvider({
+    language: frozen.language,
+    baseUrl: frozen.baseUrl,
+    model: frozen.model,
+    apiKey: apiKey || undefined,
+    allowExternalModel: frozen.allowExternalModel || frozen.externalTransferConsent,
+    timeoutMs: frozen.timeoutMs,
+    maxRetries: frozen.maxRetries,
+    maxRetryDelayMs: frozen.maxRetryDelayMs,
+    inputPrice: frozen.inputPrice,
+    outputPrice: frozen.outputPrice,
+    cacheReadPrice: frozen.cacheReadPrice,
+    contextSize: frozen.contextSize,
+    costCapUsd: maxCostUsd,
   });
+  return { provider, cleanup: () => {} };
 }
 
 function buildPolicy(
   scenario: Scenario,
   steps: RouteStep[],
   provider: ModelProvider | null,
+  sessionBoundaries: readonly number[] = [],
 ): PlayPolicy {
   if (provider) {
     return new ExplorePolicy({
@@ -187,7 +281,7 @@ function buildPolicy(
     });
   }
   if (scenario.mode === "smoke") return new SmokePolicy(steps);
-  return new ReplayPolicy(steps);
+  return new ReplayPolicy(steps, sessionBoundaries);
 }
 
 function lastRoutePostcondition(steps: RouteStep[]): Postcondition | undefined {
@@ -302,24 +396,84 @@ export async function executeRun(input: ExecuteRunInput): Promise<ExecuteRunResu
     fence,
   );
 
+  const frozen = frozenConfigFromSnapshot(snapshot.manifest, snapshot.modelConfig);
+  const frozenPrices: ModelPrices = {
+    inputPrice: frozen.inputPrice,
+    outputPrice: frozen.outputPrice,
+    cacheReadPrice: frozen.cacheReadPrice,
+  };
+  const costAccounting: "known" | "unknown" =
+    frozen.provider === "fake"
+      ? "known"
+      : frozen.provider === "openai-compat" &&
+          typeof frozen.inputPrice === "number" &&
+          typeof frozen.outputPrice === "number"
+        ? "known"
+        : "unknown";
   const budget = new BudgetTracker({
     maxWallMs: preset.maxWallMs,
     maxActions: preset.maxActions,
     maxModelCalls: preset.maxModelCalls,
+    maxModelAttempts: preset.maxModelAttempts,
+    maxCostUsd: preset.maxCostUsd,
+    costAccounting,
     maxArtifactBytes: preset.maxArtifactBytes,
     maxIdleMs: preset.maxIdleMs,
   });
+  if (snapshot.resumeFromRunId) {
+    const previous = store.getRun(snapshot.resumeFromRunId);
+    if (previous) {
+      let metrics: { decisionCount?: number; attemptCount?: number } | null = null;
+      try {
+        const file = path.join(path.dirname(runDir), snapshot.resumeFromRunId, "metrics.json");
+        metrics = JSON.parse(fs.readFileSync(file, "utf-8")) as { decisionCount?: number; attemptCount?: number };
+      } catch { /* Cost admission uses the durable ledger, never metrics. */ }
+      budget.seed({
+        elapsedWallMs: previous.elapsedWallMs,
+        actionsCount: previous.actionsCount,
+        decisions: metrics?.decisionCount ?? previous.modelCallsCount,
+        attempts: metrics?.attemptCount ?? previous.modelCallsCount,
+      });
+    }
+  }
+  const durableCost = preset.maxCostUsd !== undefined;
+  const initialBalance = durableCost ? store.costLedger.read(runId) : null;
+  if (durableCost) {
+    budget.seed(initialBalance ? {
+      attempts: initialBalance.attempts,
+      costKnownUsd: initialBalance.known,
+      costReservedUsd: initialBalance.reserved,
+      unresolvedCostUsd: initialBalance.unresolved,
+      costUnknown: initialBalance.unknown,
+      unknownUnreserved: initialBalance.unreserved,
+    } : { costUnknown: true, unknownUnreserved: true });
+  }
   const timeline = new TimelineRecorder(runId, runDir);
   const memory: PolicyMemory = emptyMemory(scenario.goal ?? `${scenario.mode} playtest of ${scenario.id}`);
   let projectAnalysisSummary: string | undefined;
-  try {
-    const analysis = JSON.parse(fs.readFileSync(path.join(dataDir, "projects", `${snapshot.projectId}.analysis.json`), "utf-8")) as Record<string, unknown>;
-    const str = (value: unknown, max: number) => typeof value === "string" && value.trim() ? value.trim().slice(0, max) : undefined;
-    const genre = str(analysis.genre, 120);
-    const summary = str(analysis.summary, 1200);
-    const controls = Array.isArray(analysis.controls) ? analysis.controls.filter((v): v is string => typeof v === "string").slice(0, 20).join(", ").slice(0, 600) : undefined;
-    projectAnalysisSummary = [genre && `Genre: ${genre}`, summary && `Summary: ${summary}`, controls && `Controls: ${controls}`].filter(Boolean).join("\n").slice(0, 2000) || undefined;
-  } catch { /* Analysis is optional. */ }
+  // Only use the analysis cached for the exact frozen identity captured at
+  // enqueue; mutable/corrupt/mismatched analysis is never injected. Visual-only
+  // black-box runs never receive source analysis regardless.
+  if (scenario.observationMode !== "visual-only" && snapshot.analysisCacheKey) {
+    try {
+      const cache = readAnalysisCache(dataDir, snapshot.projectId);
+      if (
+        !cache.corrupt &&
+        cache.entry &&
+        cache.entry.key === snapshot.analysisCacheKey &&
+        evaluateAnalysisCache(cache.entry, snapshot.analysisCacheKey, Date.now(), false) === "hit"
+      ) {
+        const analysis = cache.entry.result.analysis as Record<string, unknown>;
+        const str = (value: unknown, max: number) => typeof value === "string" && value.trim() ? value.trim().slice(0, max) : undefined;
+        const genre = str(analysis.genre, 120);
+        const summary = str(analysis.summary, 1200);
+        const controls = Array.isArray(analysis.controls) ? analysis.controls.filter((v): v is string => typeof v === "string").slice(0, 20).join(", ").slice(0, 600) : undefined;
+        projectAnalysisSummary = [genre && `Genre: ${genre}`, summary && `Summary: ${summary}`, controls && `Controls: ${controls}`].filter(Boolean).join("\n").slice(0, 2000) || undefined;
+      }
+    } catch {
+      /* Frozen analysis cache is optional and must never trigger a paid call. */
+    }
+  }
   const persistMemory = () => writeFileAtomic(path.join(runDir, "memory.json"), JSON.stringify(memory, null, 2));
   const findings: Finding[] = [];
   const carriedFindings: Finding[] = [];
@@ -456,23 +610,14 @@ export async function executeRun(input: ExecuteRunInput): Promise<ExecuteRunResu
   const modelTokens = {
     prompt: 0,
     completion: 0,
+    cacheRead: 0,
     costUsd: null as number | null,
     anyCost: false,
+    costKind: "unknown" as "actual" | "estimate" | "unknown" | "zero",
+    actualCostUsd: null as number | null,
+    estimatedCostUsd: null as number | null,
+    unknownCost: false,
   };
-  let studioPrices: ModelPrices = {};
-  try {
-    const configFile = path.join(dataDir, "agent-config.json");
-    if (fs.existsSync(configFile)) {
-      const studio = resolveEffectiveAgentConfig(loadAgentConfig(configFile, dataDir), undefined, dataDir);
-      studioPrices = {
-        inputPrice: studio.inputPrice ?? null,
-        outputPrice: studio.outputPrice ?? null,
-        cacheReadPrice: studio.cacheReadPrice ?? null,
-      };
-    }
-  } catch {
-    studioPrices = {};
-  }
   let observationsCount = 0;
   let actionSeq = 0;
   let postconditionChecks = 0;
@@ -481,6 +626,9 @@ export async function executeRun(input: ExecuteRunInput): Promise<ExecuteRunResu
 
   const abortController = new AbortController();
   let leaseLost = false;
+  const onExternalAbort = () => abortController.abort();
+  if (input.signal?.aborted) abortController.abort();
+  else input.signal?.addEventListener("abort", onExternalAbort, { once: true });
   const heartbeat = setInterval(() => {
     try {
       if (store.isCancelRequested(runId)) {
@@ -511,7 +659,15 @@ export async function executeRun(input: ExecuteRunInput): Promise<ExecuteRunResu
   let resolvedTarget: ResolvedTarget | null = null;
   let policy: PlayPolicy | null = null;
   let activeProvider: ModelProvider | null = null;
+  let providerCleanup: () => void = () => {};
   let policyError: string | null = null;
+  let goalVerification: GoalVerification = "not_configured";
+  const lastObservation = { before: null as Observation | null };
+  let terminalTransitionDetail: string | null = null;
+  let replayDivergence: string | null = null;
+  let replayTimingEnabled = false;
+  let replaySegmentElapsedMs = 0;
+  let replaySegmentBaseClockMs = 0;
   let targetUnreachable: string | null = null;
   let providerFailure: string | null = null;
   let fatalActionError: string | null = null;
@@ -749,6 +905,7 @@ export async function executeRun(input: ExecuteRunInput): Promise<ExecuteRunResu
     if (obs.screenshotRelPath) shotRels.add(obs.screenshotRelPath);
     if (obs.canonicalScreenshotRelPath) shotRels.add(obs.canonicalScreenshotRelPath);
     if (shotRels.size > 0) observationScreenshotRelPaths.set(obs.observationId, shotRels);
+    const observeTiming = driver?.getLatestObserveTiming?.() ?? null;
     timeline.append({
       type: "observation.captured",
       observationId: obs.observationId,
@@ -757,6 +914,13 @@ export async function executeRun(input: ExecuteRunInput): Promise<ExecuteRunResu
       imagePixels: obs.imagePixels,
       visualHash: obs.visualHash,
       duplicateOfPrevious: obs.duplicateOfPrevious ?? obs.screenshotRelPath === null,
+      ...(observeTiming
+        ? {
+            captureMs: observeTiming.captureMs,
+            encodeMs: observeTiming.encodeMs,
+            frameBytes: observeTiming.frameBytes,
+          }
+        : {}),
     });
     for (const issue of visualIssuesFromProbe(obs.probe)) {
       if (seenVisualIssues.has(issue.title)) continue;
@@ -905,12 +1069,21 @@ export async function executeRun(input: ExecuteRunInput): Promise<ExecuteRunResu
         scenario.mode === "explore"
           ? []
           : (snapshot.routeSteps ?? resolveScenarioSteps(scenario, manifestBaseDir));
-      const provider = scenario.mode === "explore" ? buildProvider(manifest, dataDir) : null;
-      activeProvider = provider;
-      policy = buildPolicy(scenario, resolvedSteps, provider);
+      replayTimingEnabled =
+        scenario.mode === "replay" &&
+        resolvedSteps.some((step) => step.timing !== undefined);
+      const built = scenario.mode === "explore"
+        ? buildProvider(frozen, dataDir, preset.maxCostUsd)
+        : null;
+      activeProvider = built?.provider ?? null;
+      providerCleanup = built?.cleanup ?? (() => {});
+      const provider = built?.provider ?? null;
+      policy = buildPolicy(scenario, resolvedSteps, provider, snapshot.routeSessionBoundaries ?? []);
       providerName = provider?.fixtureProvider ? "fake (CI fixture provider; not a real model)" : provider?.name ?? null;
     } catch (err) {
-      policyError = err instanceof Error ? err.message : String(err);
+      policyError = err instanceof FrozenConfigError
+        ? `${err.code}: ${err.message}`
+        : err instanceof Error ? err.message : String(err);
       stopReason = "harness_error";
       return;
     }
@@ -924,11 +1097,14 @@ export async function executeRun(input: ExecuteRunInput): Promise<ExecuteRunResu
       target: resolvedTarget,
       runDir,
       quotaBytes: preset.maxArtifactBytes,
+      captureModelFrame: scenario.mode === "explore" && activeProvider?.wantsImage === true,
       perfSampling: preset.perfSampling,
       perfSampleIntervalMs: preset.perfSampleIntervalMs,
       headless: input.headless ?? true,
       allowReload,
       storageStatePath: resumeStoragePath,
+      replayVirtualClock: replayTimingEnabled,
+      replayStartTimeMs: snapshot.routeSessionClocks?.find((clock) => clock.stepIndex === 0)?.timeMs,
     });
 
     try {
@@ -959,8 +1135,52 @@ export async function executeRun(input: ExecuteRunInput): Promise<ExecuteRunResu
     memory.knownControls = currentObs.interactiveCount > 0 ? ["interactive elements present"] : [];
     drainTelemetry();
     await sampleAndRecordPerf();
+    if (replayTimingEnabled) {
+      replaySegmentBaseClockMs = await driver.currentReplayClockMs();
+      replaySegmentElapsedMs = 0;
+    }
+
+    if (scenario.mode === "replay" && snapshot.routeStartState) {
+      const startState = snapshot.routeStartState;
+      const problems: string[] = [];
+      if (startState.profileId && startState.profileId !== profile.id) {
+        problems.push(`profile ${profile.id} differs from recorded ${startState.profileId}`);
+      }
+      if (
+        startState.viewportCss &&
+        (startState.viewportCss.width !== currentObs.viewportCss.width ||
+          startState.viewportCss.height !== currentObs.viewportCss.height)
+      ) {
+        problems.push(
+          `viewport ${currentObs.viewportCss.width}x${currentObs.viewportCss.height} differs from recorded ${startState.viewportCss.width}x${startState.viewportCss.height}`,
+        );
+      }
+      if (startState.visualHash && currentObs.visualHash) {
+        const distance = hammingDistance(startState.visualHash, currentObs.visualHash);
+        if (distance > 16) problems.push(`initial visual hash differs (distance ${distance}/64)`);
+      }
+      if (problems.length > 0) {
+        replayDivergence = `Initial replay state differs from the recorded route start: ${problems.join("; ")}`;
+        stopReason = "replay_diverged";
+        findings.push({
+          findingId: newFindingId(),
+          runId,
+          class: "harness_error",
+          severity: "P1",
+          confidence: "high",
+          category: "environment",
+          title: "Replay diverged from recorded route start",
+          description: `${replayDivergence}. Recorded actions were not executed to avoid silent divergence.`,
+          evidenceIds: [currentObs.observationId],
+          reproduction: `scenario=${scenario.id}; profile=${profile.id}; viewport=${currentObs.viewportCss.width}x${currentObs.viewportCss.height}`,
+          validationNote: "Start-state guard compared profile, viewport and initial visual hash against the exported route metadata.",
+          createdAt: new Date().toISOString(),
+        });
+      }
+    }
 
     outer: while (true) {
+      if (replayDivergence) break;
       if (abortController.signal.aborted || store.isCancelRequested(runId)) {
         markAborted();
         break;
@@ -986,10 +1206,36 @@ export async function executeRun(input: ExecuteRunInput): Promise<ExecuteRunResu
         maxActions: preset.maxActions,
         observationMode: scenario.observationMode,
         currentFrameDataUrl: driver.getLatestFrameDataUrl?.() ?? null,
-        modelBudget: { consumeAttempt: () => budget.tryConsumeModelAttempt() },
-        projectAnalysisSummary,
+        fullFrameDataUrl: driver.getLatestFullFrameDataUrl?.() ?? null,
+        modelBudget: {
+          consumeAttempt: (maximumCost) => {
+            if (!durableCost) return budget.tryConsumeModelAttempt(maximumCost);
+            const check = budget.checkModelBudget(maximumCost);
+            if (!check.ok) return check;
+            if (maximumCost === undefined) return { ok: false, reason: "cost_limit", detail: "Missing cost reservation" };
+            let attemptId: string | null;
+            try {
+              attemptId = store.costLedger.reserve(runId, maximumCost, preset.maxCostUsd!, fence);
+            } catch {
+              return { ok: false, reason: "cost_limit", detail: "Cost ledger unavailable" };
+            }
+            if (!attemptId) return { ok: false, reason: "cost_limit", detail: "Cost ledger cannot authorize request" };
+            const grant = budget.tryConsumeModelAttempt(maximumCost);
+            return grant.ok ? { ok: true, reservedCostUsd: maximumCost, attemptId } : grant;
+          },
+          settleAttempt: (reserved, actual, attemptId) => {
+            if (durableCost) {
+              if (!attemptId) throw new Error("Missing cost attempt identity");
+              if (!store.costLedger.settle(runId, attemptId, actual)) return;
+            }
+            budget.settleModelAttemptCost(reserved, actual);
+          },
+        },
+        projectAnalysisSummary: scenario.observationMode === "visual-only" ? undefined : projectAnalysisSummary,
       };
 
+      const decideStarted = performance.now();
+      const budgetBeforeDecide = budget.counts;
       let decision: PolicyDecision;
       try {
         decision = await policy.decide(ctx, abortController.signal);
@@ -999,8 +1245,12 @@ export async function executeRun(input: ExecuteRunInput): Promise<ExecuteRunResu
           break;
         }
         if (err instanceof ProviderError) {
-          if (err.code === "budget_exhausted" || err.code === "time_limit") {
-            budgetStop = err.code === "time_limit" ? "time_limit" : "budget_limit";
+          if (err.code === "budget_exhausted" || err.code === "time_limit" || err.code === "cost_limit") {
+            budgetStop = err.code === "time_limit"
+              ? "time_limit"
+              : err.code === "cost_limit"
+                ? "cost_limit"
+                : "budget_limit";
             stopReason = budgetStop;
             break;
           }
@@ -1017,20 +1267,61 @@ export async function executeRun(input: ExecuteRunInput): Promise<ExecuteRunResu
         const u = decision.modelUsage;
         if (u?.promptTokens) modelTokens.prompt += u.promptTokens;
         if (u?.completionTokens) modelTokens.completion += u.completionTokens;
-        const callCost = typeof u?.costUsd === "number"
-          ? u.costUsd
-          : computeCostUsd(
-              {
-                promptTokens: u?.promptTokens,
-                completionTokens: u?.completionTokens,
-                cacheReadTokens: u?.cacheReadTokens,
-              },
-              studioPrices,
-            );
-        if (callCost !== null) {
+        if (u?.cacheReadTokens) modelTokens.cacheRead += u.cacheReadTokens;
+        let callCost: number | null;
+        let kind: "actual" | "estimate" | "unknown" | "zero";
+        if (activeProvider?.fixtureProvider) {
+          callCost = 0;
+          kind = "zero";
+        } else if (typeof u?.costUsd === "number" && Number.isFinite(u.costUsd)) {
+          kind = u.costKind === "actual" ? "actual" : "estimate";
+          callCost = u.costUsd;
+        } else {
+          const computed = computeCostUsd(
+            {
+              promptTokens: u?.promptTokens,
+              completionTokens: u?.completionTokens,
+              cacheReadTokens: u?.cacheReadTokens,
+            },
+            frozenPrices,
+          );
+          if (computed === null) {
+            callCost = null;
+            kind = "unknown";
+          } else {
+            callCost = computed;
+            kind = "estimate";
+          }
+        }
+        if (!u?.budgetSettled) budget.recordCost(callCost);
+        if (callCost === null) {
+          modelTokens.unknownCost = true;
+          if (modelTokens.costKind !== "actual" && modelTokens.costKind !== "estimate" && modelTokens.costKind !== "zero") {
+            modelTokens.costKind = "unknown";
+          }
+        } else {
           modelTokens.anyCost = true;
           modelTokens.costUsd = (modelTokens.costUsd ?? 0) + callCost;
+          if (kind === "actual") {
+            modelTokens.costKind = "actual";
+            modelTokens.actualCostUsd = (modelTokens.actualCostUsd ?? 0) + callCost;
+          } else if (kind === "zero") {
+            if (!modelTokens.anyCost || modelTokens.costKind === "unknown") modelTokens.costKind = "zero";
+          } else if (modelTokens.costKind !== "actual") {
+            modelTokens.costKind = "estimate";
+            modelTokens.estimatedCostUsd = (modelTokens.estimatedCostUsd ?? 0) + callCost;
+          }
         }
+        timeline.append({
+          type: "model.decision",
+          durationMs: Math.max(0, Math.round(performance.now() - decideStarted)),
+          modelCalls,
+          attempts: Math.max(0, budget.counts.attemptCount - budgetBeforeDecide.attemptCount),
+          ...(u?.promptTokens !== undefined ? { promptTokens: u.promptTokens } : {}),
+          ...(u?.completionTokens !== undefined ? { completionTokens: u.completionTokens } : {}),
+          ...(u?.inputBytes !== undefined ? { inputBytes: u.inputBytes } : {}),
+          costKind: modelTokens.costKind,
+        });
       }
       ingestProposedFindings(decision.findings, currentObs);
 
@@ -1048,7 +1339,11 @@ export async function executeRun(input: ExecuteRunInput): Promise<ExecuteRunResu
         break;
       }
 
+      const isExplorePolicy = policy.name === "explore";
+      let canContinueGuarded = false;
       for (let planIdx = 0; planIdx < decision.plan.length; planIdx++) {
+        if (isExplorePolicy && planIdx > 0 && !canContinueGuarded) break;
+        canContinueGuarded = false;
         const planned = decision.plan[planIdx]!;
         if (abortController.signal.aborted || store.isCancelRequested(runId)) {
           markAborted();
@@ -1066,8 +1361,46 @@ export async function executeRun(input: ExecuteRunInput): Promise<ExecuteRunResu
           if (memory.lastSteps.length > 20) memory.lastSteps.shift();
           continue;
         }
+        if (planned.reloadBefore) {
+          try {
+            const clock = snapshot.routeSessionClocks?.find((entry) => entry.stepIndex === actionSeq);
+            if (clock) await driver.setReplayClockTime(clock.timeMs);
+            await driver.reloadForSessionBoundary(abortController.signal);
+          } catch (err) {
+            if (isAbortError(err) || abortController.signal.aborted) {
+              markAborted();
+              break outer;
+            }
+            policyError = err instanceof Error ? err.message : String(err);
+            stopReason = "harness_error";
+            break outer;
+          }
+          currentObs = await driver.observe(undefined, abortController.signal);
+          recordObservation(currentObs);
+          drainTelemetry();
+          replaySegmentBaseClockMs = await driver.currentReplayClockMs();
+          replaySegmentElapsedMs = 0;
+        }
+        if (replayTimingEnabled) {
+          if (planned.recordedTiming) {
+            await driver.pauseReplayClock();
+            const startMs = Math.max(0, planned.recordedTiming.startMs);
+            const currentElapsed = Math.max(0, (await driver.currentReplayClockMs()) - replaySegmentBaseClockMs);
+            if (startMs > currentElapsed) {
+              await driver.advanceReplayClock(startMs - currentElapsed);
+            }
+            replaySegmentElapsedMs = startMs;
+            // CSS dialog transitions run on real time; give them a short real
+            // settle after a virtual-time jump before dispatching input.
+            await new Promise((resolve) => setTimeout(resolve, 400));
+            await driver.resumeReplayClock();
+          } else {
+            await driver.resumeReplayClock();
+          }
+        }
 
         const beforeObs = currentObs;
+        lastObservation.before = beforeObs;
         const action = ActionSchema.parse(withObservationId(planned.spec, beforeObs.observationId));
         const actionId = `act_${String(actionSeq++).padStart(4, "0")}`;
         timeline.append({
@@ -1118,6 +1451,10 @@ export async function executeRun(input: ExecuteRunInput): Promise<ExecuteRunResu
             fatalActionError = actionError;
             stopReason = "harness_error";
           }
+        } finally {
+          if (replayTimingEnabled && planned.recordedTiming) {
+            await driver.pauseReplayClock().catch(() => {});
+          }
         }
 
         let afterObs: Observation | null = null;
@@ -1125,6 +1462,16 @@ export async function executeRun(input: ExecuteRunInput): Promise<ExecuteRunResu
 
         if (dispatched) {
           try {
+            if (replayTimingEnabled && planned.recordedTiming) {
+              await driver.pauseReplayClock();
+              const clockAfterAction = await driver.currentReplayClockMs();
+              const currentElapsed = Math.max(0, clockAfterAction - replaySegmentBaseClockMs);
+              const endMs = Math.max(planned.recordedTiming.endMs, currentElapsed);
+              if (endMs > currentElapsed) {
+                await driver.advanceReplayClock(endMs - currentElapsed);
+              }
+              replaySegmentElapsedMs = endMs;
+            }
             afterObs = await driver.observe({ critical: planned.screenshot === true }, abortController.signal);
             recordObservation(afterObs);
             if (planned.postcondition) {
@@ -1202,6 +1549,46 @@ export async function executeRun(input: ExecuteRunInput): Promise<ExecuteRunResu
               : false;
           const visualChanged =
             beforeObs.visualHash && afterObs.visualHash ? hashedChange : true;
+          const recordedRouteGuard = scenario.mode === "replay" && snapshot.routeStartState !== undefined && snapshot.routeStartState !== null;
+          if (recordedRouteGuard) {
+            let divergence: string | null = null;
+            const hashKnown = Boolean(beforeObs.visualHash && afterObs.visualHash);
+            const exactSameFrame =
+              hashKnown && beforeObs.visualHash && afterObs.visualHash
+                ? hammingDistance(beforeObs.visualHash, afterObs.visualHash) <= 1
+                : false;
+            // A recorded `wait` is timing, not a gameplay transition; animation
+            // periods can legitimately capture the same frame after the wait.
+            if (
+              planned.spec.kind !== "wait" &&
+              planned.expectedVisualChange === true &&
+              hashKnown &&
+              exactSameFrame
+            ) {
+              divergence = `recorded action ${actionId} expected a visual state change, but the replayed frame was unchanged`;
+            }
+            if (planned.postcondition && pcResult && !pcResult.ok) {
+              divergence = `recorded action ${actionId} postcondition failed: ${pcResult.detail}`;
+            }
+            if (divergence) {
+              replayDivergence = divergence;
+              stopReason = "replay_diverged";
+              findings.push({
+                findingId: newFindingId(),
+                runId,
+                class: "harness_error",
+                severity: "P1",
+                confidence: "high",
+                category: "environment",
+                title: "Replay diverged from recorded route",
+                description: `${divergence}. Remaining recorded actions were not executed.`,
+                evidenceIds: [beforeObs.observationId, afterObs.observationId],
+                reproduction: `scenario=${scenario.id}; actionId=${actionId}; action=${JSON.stringify(planned.spec)}`,
+                validationNote: "Replay stopped at the first divergence instead of continuing silently or claiming a pass.",
+                createdAt: new Date().toISOString(),
+              });
+            }
+          }
           const outcomeTag = screenChanged || visualChanged ? "[CHANGED]" : "[NO_CHANGE]";
           const sig = actionSignature(planned.spec);
           memory.lastSteps.push(`${outcomeTag} ${sig} — ${desc}`);
@@ -1256,11 +1643,27 @@ export async function executeRun(input: ExecuteRunInput): Promise<ExecuteRunResu
               }
             }
           }
-          if (fatalActionError) break outer;
-          // Replan after a meaningful state change instead of executing the rest
-          // of the old plan against a stale observation.
+          if (fatalActionError || replayDivergence) break outer;
+          // Guarded action batching: default is a single action per decision.
+          // A second/third planned action runs only for exploration plans that
+          // carry an explicit, host-verified postcondition guard on this action,
+          // with no navigation/title/viewport divergence. Otherwise stop and
+          // replan from the fresh observation.
           const hasMorePlanned = planIdx < decision.plan.length - 1;
-          if (hasMorePlanned && (screenChanged || hashedChange)) break;
+          if (hasMorePlanned) {
+            if (isExplorePolicy) {
+              const urlChanged = beforeObs.url !== afterObs.url;
+              const titleChanged = beforeObs.title !== afterObs.title;
+              const viewportChanged =
+                beforeObs.viewportCss.width !== afterObs.viewportCss.width ||
+                beforeObs.viewportCss.height !== afterObs.viewportCss.height;
+              const guardOk = planned.postcondition !== undefined && pcResult?.ok === true;
+              canContinueGuarded = guardOk && !urlChanged && !titleChanged && !viewportChanged;
+              if (!canContinueGuarded) break;
+            } else if (screenChanged || hashedChange) {
+              break;
+            }
+          }
         } else {
           if (stale || !dispatched) {
             const fresh = await driver.observe(undefined, abortController.signal);
@@ -1306,35 +1709,50 @@ export async function executeRun(input: ExecuteRunInput): Promise<ExecuteRunResu
     drainTelemetry();
     if (finalDriver) await sampleAndRecordPerf().catch(() => {});
 
+    const explicitTerminal = scenario.terminalPostcondition !== undefined;
+    const terminalVerifier = explicitTerminal
+      ? scenario.terminalPostcondition
+      : scenario.mode !== "explore"
+        ? lastRoutePostcondition(resolvedSteps)
+        : undefined;
+    // A pixelChanged postcondition is an edge/transition predicate, not an
+    // independent terminal game-goal state. Only DOM/probe/storage/text
+    // conditions can establish a terminal goal; transition-only checks stay
+    // explicitly unverified and can never yield a verified PASS.
+    const independentTerminal = terminalVerifier && terminalVerifier.type !== "pixelChanged"
+      ? terminalVerifier
+      : undefined;
+    const transitionOnlyTerminal = terminalVerifier && terminalVerifier.type === "pixelChanged"
+      ? terminalVerifier
+      : undefined;
+    goalVerification = independentTerminal || transitionOnlyTerminal ? "not_verified" : "not_configured";
+
     if (finalStopReason === "goal_completed") {
       if (deadlineHit) {
         budgetStop = "time_limit";
         stopReason = "time_limit";
         finalStopReason = "time_limit";
       } else if (finalDriver && execObs) {
-        const explicitTerminal = scenario.terminalPostcondition !== undefined;
-        const verifier = explicitTerminal
-          ? scenario.terminalPostcondition
-          : scenario.mode !== "explore"
-            ? lastRoutePostcondition(resolvedSteps)
-            : undefined;
-        if (verifier) {
+        if (independentTerminal) {
+          const verifier = independentTerminal;
           try {
             const vr = await finalDriver.checkPostcondition(
               verifier,
-              execObs,
+              lastObservation.before ?? execObs,
               execObs,
               abortController.signal,
             );
             postconditionChecks++;
             if (vr.ok) {
               verifiedTerminal = true;
+              goalVerification = "verified_pass";
               const okSig = postconditionSignature(verifier);
               for (const pf of pendingFailures) {
                 if (pf.signature === okSig) pf.resolved = true;
               }
             } else {
               verifiedTerminal = false;
+              goalVerification = "verified_fail";
               postconditionFailures++;
               const sig = postconditionSignature(verifier);
               const existing = pendingFailures.find((pf) => pf.signature === sig);
@@ -1368,8 +1786,10 @@ export async function executeRun(input: ExecuteRunInput): Promise<ExecuteRunResu
             if (isAbortError(err) || abortController.signal.aborted) {
               markAborted();
               finalStopReason = snap.stopReason();
+              goalVerification = "not_verified";
             } else {
               verifiedTerminal = false;
+              goalVerification = "not_verified";
               postconditionFailures++;
               const detail = `terminal verifier error: ${err instanceof Error ? err.message : String(err)}`;
               const sig = postconditionSignature(verifier);
@@ -1397,8 +1817,42 @@ export async function executeRun(input: ExecuteRunInput): Promise<ExecuteRunResu
               }
             }
           }
+        } else if (transitionOnlyTerminal) {
+          verifiedTerminal = false;
+          goalVerification = "not_verified";
+          try {
+            const before = lastObservation.before;
+            if (before && before.observationId !== execObs.observationId) {
+              const vr = await finalDriver.checkPostcondition(
+                transitionOnlyTerminal,
+                before,
+                execObs,
+                abortController.signal,
+              );
+              postconditionChecks++;
+              terminalTransitionDetail = `transition-only (not terminal proof): ${vr.detail}`;
+            } else {
+              terminalTransitionDetail =
+                "transition-only verifier needs distinct before/after observations; not treated as terminal state proof";
+            }
+          } catch (err) {
+            if (isAbortError(err) || abortController.signal.aborted) {
+              markAborted();
+              finalStopReason = snap.stopReason();
+            } else {
+              terminalTransitionDetail = `transition-only check error: ${err instanceof Error ? err.message : String(err)}`;
+            }
+          }
         }
       }
+    }
+
+    // Exploration that ended without an independent terminal verifier is
+    // reported as exploration_completed, never goal_completed.
+    if (finalStopReason === "goal_completed" && scenario.mode === "explore" && !independentTerminal) {
+      finalStopReason = "exploration_completed";
+      stopReason = "exploration_completed";
+      goalVerification = transitionOnlyTerminal ? "not_verified" : "not_configured";
     }
 
     if (snap.stuckHit() && execObs) {
@@ -1554,8 +2008,17 @@ export async function executeRun(input: ExecuteRunInput): Promise<ExecuteRunResu
       } else {
         verdict = "passed";
       }
+    } else if (finalStopReason === "exploration_completed") {
+      // Exploration reached its stopping condition but no independent terminal
+      // verifier exists; this is never a verified goal PASS.
+      state = "completed";
+      verdict = hasConfirmed ? "failed" : "partial";
+    } else if (finalStopReason === "replay_diverged") {
+      // Recorded replay diverged from the recorded state; stop and report, never fake PASS.
+      state = "completed";
+      verdict = hasConfirmed ? "failed" : "partial";
     } else {
-      // time_limit / budget_limit: never failed on their own.
+      // time_limit / budget_limit / cost_limit: never failed on their own.
       state = "completed";
       verdict = hasConfirmed ? "failed" : "partial";
       finalStopReason = snap.budgetStop() ?? "budget_limit";
@@ -1571,6 +2034,7 @@ export async function executeRun(input: ExecuteRunInput): Promise<ExecuteRunResu
         : snap.providerFailure() ??
           snap.policyError() ??
           snap.fatalActionError() ??
+          replayDivergence ??
           snap.targetUnreachable() ??
           snap.unsafeNavigation() ??
           null;
@@ -1601,7 +2065,9 @@ export async function executeRun(input: ExecuteRunInput): Promise<ExecuteRunResu
         state,
         verdict,
         stopReason: finalStopReason,
-        detail: errorMessage ?? undefined,
+        goalVerification,
+        ...(terminalTransitionDetail ? { transitionDetail: terminalTransitionDetail } : {}),
+        detail: [errorMessage, terminalTransitionDetail].filter(Boolean).join('; ') || undefined,
       });
       finalizedTimeline = await timeline.finalize();
       const timelineArt = store.addArtifact(
@@ -1679,30 +2145,71 @@ export async function executeRun(input: ExecuteRunInput): Promise<ExecuteRunResu
       findingsByClass,
       perf: summarizePerf(perfSamples),
       modelProvider: providerName,
-      modelTokens:
-        modelTokens.prompt > 0 || modelTokens.completion > 0 || modelTokens.anyCost
-          ? {
-              prompt: modelTokens.prompt,
-              completion: modelTokens.completion,
-              costUsd: modelTokens.anyCost ? modelTokens.costUsd : null,
-            }
-          : null,
+      modelTokens: (() => {
+        const budgetCost = budget.snapshot();
+        const balance = durableCost ? store.costLedger.read(runId) : null;
+        const hasAccountingInfo =
+          modelTokens.prompt > 0 ||
+          modelTokens.completion > 0 ||
+          modelTokens.anyCost ||
+          modelTokens.unknownCost ||
+          budgetCost.attemptCount > 0 ||
+          budgetCost.costReservedUsd > 0 ||
+          budgetCost.costUnresolvedUsd > 0 ||
+          budgetCost.costUnknown || !!balance;
+        if (!hasAccountingInfo) return null;
+        const unknownCost = modelTokens.unknownCost || budgetCost.costUnknown || !!balance?.unknown;
+        const costKind =
+          modelTokens.anyCost
+            ? modelTokens.costKind
+            : balance && balance.known > 0
+              ? "estimate"
+              : unknownCost
+              ? "unknown"
+              : modelTokens.costKind;
+        return {
+          prompt: modelTokens.prompt,
+          completion: modelTokens.completion,
+          cacheRead: modelTokens.cacheRead,
+          costUsd: balance
+            ? (balance.known > 0 || (modelTokens.anyCost && !unknownCost) ? balance.known : null)
+            : modelTokens.anyCost ? modelTokens.costUsd : null,
+          costKind,
+          actualCostUsd: modelTokens.actualCostUsd,
+          estimatedCostUsd: balance && balance.known > 0 ? balance.known : modelTokens.estimatedCostUsd,
+          unknownCost,
+          reservedCostUsd: balance?.reserved ?? budgetCost.costReservedUsd,
+          unresolvedCostUsd: balance?.unresolved ?? budgetCost.costUnresolvedUsd,
+          ...(balance ? { unknownUnreserved: balance.unreserved } : {}),
+        };
+      })(),
       budgetLimits: {
         maxWallMs: preset.maxWallMs,
         maxActions: preset.maxActions,
         maxModelCalls: preset.maxModelCalls,
+        maxModelAttempts: preset.maxModelAttempts ?? null,
+        maxCostUsd: preset.maxCostUsd ?? null,
         maxArtifactBytes: preset.maxArtifactBytes,
         maxIdleMs: preset.maxIdleMs,
+      },
+      transitionVerification: terminalTransitionDetail,
+      modelConfig: {
+        provider: frozen.provider,
+        model: frozen.model || null,
+        source: frozen.source,
+        language: frozen.language,
+        externalTransferConsent: frozen.externalTransferConsent,
       },
     };
     finalMetrics = metrics;
 
-    assertRunInvariant({ state, verdict, stopReason: finalStopReason });
+    assertRunInvariant({ state, verdict, stopReason: finalStopReason, goalVerification });
     const projectedRun: Run = {
       ...currentRun,
       state,
       verdict,
       stopReason: finalStopReason,
+      goalVerification,
       finishedAt,
       elapsedWallMs,
       actionsCount: counts.actionsCount,
@@ -1769,6 +2276,7 @@ export async function executeRun(input: ExecuteRunInput): Promise<ExecuteRunResu
         state,
         verdict,
         stopReason: finalStopReason,
+        goalVerification,
         finishedAt,
         elapsedWallMs,
         actionsCount: counts.actionsCount,
@@ -1829,6 +2337,7 @@ export async function executeRun(input: ExecuteRunInput): Promise<ExecuteRunResu
       /* best effort */
     }
   } finally {
+    input.signal?.removeEventListener("abort", onExternalAbort);
     clearInterval(heartbeat);
     clearInterval(cancelPoll);
     clearTimeout(deadlineTimer);
@@ -1844,6 +2353,11 @@ export async function executeRun(input: ExecuteRunInput): Promise<ExecuteRunResu
     const providerToDispose = activeProvider as ModelProvider | null;
     if (providerToDispose?.dispose) {
       await withTimeout(Promise.resolve(providerToDispose.dispose()).catch(() => {}), 5000);
+    }
+    try {
+      providerCleanup();
+    } catch {
+      /* best effort temp credential dir cleanup */
     }
   }
 

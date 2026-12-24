@@ -27,7 +27,9 @@
     "sbom": "node scripts/sbom.mjs",
     "soak": "tsx scripts/soak.ts",
     "start": "node dist/cli/index.js",
-    "serve": "node dist/cli/index.js --data-dir .gameplay-qa ui --port 4317 --allow-lan --with-worker"
+    "serve": "node dist/cli/index.js --data-dir .gameplay-qa ui --port 4317 --with-worker",
+    "benchmark": "tsx scripts/provider-benchmark.ts",
+    "benchmark:timeline": "tsx scripts/timeline-benchmark.ts"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.3",

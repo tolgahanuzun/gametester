@@ -22,6 +22,8 @@ export interface BrowserDriver {
   samplePerf(): Promise<PerfSamplePayload | null>;
   /** Ephemeral current frame as a data URL, independent of disk dedup. */
   getLatestFrameDataUrl?(maxBytes?: number): string | null;
+  getLatestFullFrameDataUrl?(maxBytes?: number): string | null;
+  getLatestObserveTiming?(): { captureMs: number; encodeMs: number; frameBytes: number } | null;
   drainTelemetry(): TelemetryEvent[];
   releaseInputs(): Promise<void>;
   /** Pause/resume page script execution (e.g. while waiting for a slow model call). */

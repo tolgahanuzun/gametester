@@ -1,4 +1,4 @@
-import type { RunState, StopReason, Verdict } from "../contracts/run.js";
+import type { GoalVerification, RunState, StopReason, Verdict } from "../contracts/run.js";
 import { isTerminalState } from "../contracts/run.js";
 
 const TRANSITIONS: Record<RunState, readonly RunState[]> = {
@@ -37,6 +37,8 @@ export interface RunInvariantInput {
   state: RunState;
   verdict: Verdict | null;
   stopReason: StopReason | null;
+  /** Optional for backward compatibility with legacy persisted runs. */
+  goalVerification?: GoalVerification | null;
 }
 
 const NON_PASS_STOP_REASONS: ReadonlySet<StopReason> = new Set([
@@ -46,6 +48,9 @@ const NON_PASS_STOP_REASONS: ReadonlySet<StopReason> = new Set([
   "worker_lost",
   "user_cancel",
   "stuck_limit",
+  "exploration_completed",
+  "cost_limit",
+  "replay_diverged",
 ]);
 
 /**
@@ -78,6 +83,12 @@ export function validateRunInvariant(run: RunInvariantInput): string | null {
   }
   if (run.state === "blocked" && run.verdict === "failed") {
     return "blocked state must not be marked failed";
+  }
+  if (run.verdict === "passed" && run.goalVerification === "verified_fail") {
+    return "a failed goal verifier cannot yield passed";
+  }
+  if (run.verdict === "passed" && run.goalVerification === "not_verified") {
+    return "an unverified terminal goal cannot yield passed";
   }
   return null;
 }

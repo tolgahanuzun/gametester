@@ -53,7 +53,19 @@ export const PresetSchema = z
     id: IdSchema,
     maxWallMs: z.number().int().min(100).max(24 * 3600 * 1000).default(60000),
     maxActions: z.number().int().min(1).max(100000).default(50),
+    /** Hard cap on model decisions (one validated model response per decision). */
     maxModelCalls: z.number().int().min(0).max(10000).default(0),
+    /**
+     * Hard cap on real provider request attempts, including 429/5xx retries.
+     * Defaults to maxModelCalls for backward compatibility when omitted.
+     */
+    maxModelAttempts: z.number().int().min(0).max(100000).optional(),
+    /**
+     * Optional hard USD cost cap. Requires known pricing and reported usage
+     * for the selected provider; otherwise the run fails closed before any
+     * external request instead of claiming a guaranteed monetary cap.
+     */
+    maxCostUsd: z.number().finite().nonnegative().max(1_000_000).optional(),
     maxArtifactBytes: z.number().int().min(1024).max(2_000_000_000).default(25_000_000),
     maxIdleMs: z.number().int().min(100).max(3600 * 1000).default(15000),
     perfSampling: z.boolean().default(false),
@@ -128,22 +140,70 @@ export const TargetSchema = z
   });
 export type Target = z.infer<typeof TargetSchema>;
 
+export const RouteStepTimingSchema = z
+  .object({
+    /** Intent time offset (ms) from the segment's first observation. */
+    startMs: z.number().int().nonnegative(),
+    /** Result/observation time offset (ms) from the segment's first observation. */
+    endMs: z.number().int().nonnegative(),
+  })
+  .strict()
+  .refine((value) => value.endMs >= value.startMs, "endMs must be >= startMs");
+
 export const RouteStepSchema = z
   .object({
     description: z.string().optional(),
     action: ActionSpecSchema,
     postcondition: PostconditionSchema.optional(),
     screenshot: z.boolean().optional(),
+    /** Recorded outcome: whether this action produced a visual state change. Used by replay divergence guards. */
+    expectedVisualChange: z.boolean().optional(),
+    /** Recorded wall-clock timing for virtual-clock replay (preserves level timers without real-hour waits). */
+    timing: RouteStepTimingSchema.optional(),
   })
   .strict();
 export type RouteStep = z.infer<typeof RouteStepSchema>;
 
+export const RouteStartStateSchema = z
+  .object({
+    profileId: z.string().optional(),
+    viewportCss: z.object({ width: z.number().int().positive(), height: z.number().int().positive() }).strict().optional(),
+    visualHash: z.string().nullable().optional(),
+  })
+  .strict();
+export type RouteStartState = z.infer<typeof RouteStartStateSchema>;
+
+export const RouteSessionClockSchema = z.object({
+  stepIndex: z.number().int().nonnegative(),
+  timeMs: z.number().int().nonnegative(),
+}).strict();
+export type RouteSessionClock = z.infer<typeof RouteSessionClockSchema>;
+
 export const RouteSchema = z
   .object({
     version: z.literal(1),
+    /** Initial state captured when the route lineage started (used by replay divergence guards). */
+    startState: RouteStartStateSchema.optional(),
+    /**
+     * Step indexes where a resumed run began on a fresh page with persisted
+     * browser storage. Replay reloads before these steps without counting an
+     * extra action.
+     */
+    sessionBoundaries: z.array(z.number().int().nonnegative()).max(100).optional(),
+    /** Recorded wall-clock anchor for each page session, including step zero. */
+    sessionClocks: z.array(RouteSessionClockSchema).max(101).optional(),
     steps: z.array(RouteStepSchema).min(1),
   })
-  .strict();
+  .strict()
+  .superRefine((route, ctx) => {
+    if (!route.sessionClocks) return;
+    const expected = [0, ...(route.sessionBoundaries ?? [])];
+    if (route.sessionClocks.length !== expected.length ||
+      route.sessionClocks.some((clock, i) => clock.stepIndex !== expected[i] ||
+        clock.stepIndex >= route.steps.length || (i > 0 && clock.stepIndex <= route.sessionClocks![i - 1]!.stepIndex))) {
+      ctx.addIssue({ code: "custom", message: "Session clocks must match the ordered session boundaries" });
+    }
+  });
 export type Route = z.infer<typeof RouteSchema>;
 
 export const ScenarioSchema = z

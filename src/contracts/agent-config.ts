@@ -27,7 +27,8 @@ export const ModelProfileSchema = z
     id: IdSchema,
     name: z.string().trim().min(1).max(128),
     provider: z.enum(["fake", "openai-compat", "omp"]).default("openai-compat"),
-    connectionId: IdSchema.optional(),
+    /** null explicitly clears the connection binding; absent preserves the previous value. */
+    connectionId: IdSchema.nullable().optional(),
     model: z.string().trim().max(256).default(""),
     analysisEngine: z.enum(["api", "pi", "omp"]).default("api"),
     language: z.enum(["tr", "en"]).optional(),
@@ -55,8 +56,9 @@ const AgentFields = ModelConfigSchema.omit({ apiKeyEnv: true, maxRetryDelayMs: t
   analysisEngine: z.enum(["api", "pi", "omp"]).default("api"),
   connections: z.array(ConnectionSchema).max(20).optional(),
   modelProfiles: z.array(ModelProfileSchema).max(50).optional(),
-  activeConnectionId: IdSchema.optional(),
-  activeProfileId: IdSchema.optional(),
+  /** null explicitly clears the active selection; absent preserves the previous value. */
+  activeConnectionId: IdSchema.nullable().optional(),
+  activeProfileId: IdSchema.nullable().optional(),
 });
 
 export const ModelRequest = AgentFields.pick({ baseUrl: true, apiKey: true, allowExternalModel: true })

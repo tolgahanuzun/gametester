@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { ActionSpecSchema } from "../../contracts/action.js";
+import { PostconditionSchema } from "../../contracts/observation.js";
 import { isPrivateAddress, isReservedHostname } from "../../security/egress.js";
 import net from "node:net";
 import { wrapUntrustedGameObservation } from "../../security/policy.js";
@@ -26,6 +27,15 @@ export interface OpenAICompatOptions {
   inputPrice?: number | null;
   outputPrice?: number | null;
   cacheReadPrice?: number | null;
+  /** Optional hard cost cap forwarded from the run preset; enables reservation/admission before each fetch. */
+  costCapUsd?: number;
+  /** Upper bound on completion tokens used for cost estimates and max_tokens when a cost cap is set. */
+  maxOutputTokens?: number;
+  /**
+   * Verified model context window (maximum input tokens). Required with a
+   * hard cost cap so the maximum request cost can be bounded before fetching.
+   */
+  contextSize?: number | null;
   fetchImpl?: typeof fetch;
 }
 
@@ -33,6 +43,11 @@ const ModelActionSchema = z
   .object({
     action: ActionSpecSchema,
     description: z.string().max(200).optional(),
+    /**
+     * Optional host-verifiable guard for multi-action batching. A second or
+     * third planned action only runs when the preceding action's guard passes.
+     */
+    postcondition: PostconditionSchema.optional(),
   })
   .strict();
 
@@ -75,7 +90,8 @@ Allowed action kinds:
 - {"kind":"press","key":"ArrowUp|ArrowDown|ArrowLeft|ArrowRight|Enter|Space|Escape|Tab|KeyW|KeyA|KeyS|KeyD|KeyP|KeyR|Digit1|Digit2|Digit3","durationMs":20..2000}
 - {"kind":"wait","durationMs":50..10000}
 - {"kind":"reload"} only if allowReload is true.
-Plan at most 3 actions. Coordinates are normalized [0,1] within the viewport. When the board state is predictable, prefer planning 2-3 sequential gameplay actions per turn to progress faster (the runner automatically replans on major screen changes).
+Default to ONE action per plan. You may plan 2-3 sequential actions ONLY when every action except the last carries a "postcondition" guard from {"type":"textVisible","text":"..."} | {"type":"selectorVisible","selector":"..."} | {"type":"selectorAbsent","selector":"..."} | {"type":"probe","path":"...","op":"eq|gte|lte|truthy","value":...} | {"type":"storageEquals","key":"...","value":"..."} | {"type":"pixelChanged","minRatio":0..1}; the runner verifies the guard after each action and stops/replans on divergence. Without a guard the plan is truncated to one action.
+Coordinates are normalized [0,1] within the viewport. The screen may be scaled for token efficiency; normalized coordinates still map to the CSS viewport.
 Avoid unnecessary "wait" actions; the runner already settles briefly after each action. Prefer direct gameplay actions.
 If a previous action in memory is tagged [NO_CHANGE], do NOT repeat the same coordinates or button; try a different piece, direction, or Undo/Replay/Reset.
 Optional "proposedFindings": at most 5 UX review findings, each {"severity":"P0|P1|P2|P3","confidence":"high|medium|low","title":"...","expected":"...","observed":"...","observationId":"...","evidenceIds":["..."]}. Only report visible UX issues; omit when unsure.
@@ -98,15 +114,46 @@ export function buildDecisionSystemPrompt(language: "tr" | "en" = "tr"): string 
     " Apply to notes, descriptions and findings. Preserve JSON keys and enum values.";
 }
 
+function clipped(value: unknown, max: number): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  if (!trimmed) return undefined;
+  return trimmed.length > max ? `${trimmed.slice(0, max - 1)}…` : trimmed;
+}
+
+/** Compact memory sent each turn: recent decisions + failing actions + verified notes, bounded. */
+function compactMemoryForPrompt(memory: BoundedObservationContext["memory"]): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  const screen = clipped(memory.currentScreen, 200);
+  if (screen) out["currentScreen"] = screen;
+  if (Array.isArray(memory.knownControls) && memory.knownControls.length > 0) {
+    out["knownControls"] = memory.knownControls.slice(0, 5).map((v) => clipped(v, 80) ?? "").filter(Boolean);
+  }
+  if (Array.isArray(memory.lastSteps) && memory.lastSteps.length > 0) {
+    out["recentDecisions"] = memory.lastSteps.slice(-5).map((v) => clipped(v, 150) ?? "").filter(Boolean);
+  }
+  if (Array.isArray(memory.failedMoves) && memory.failedMoves.length > 0) {
+    out["failedActions"] = memory.failedMoves.slice(-4).map((v) => clipped(v, 120) ?? "").filter(Boolean);
+  }
+  if (Array.isArray(memory.findings) && memory.findings.length > 0) {
+    out["findings"] = memory.findings.slice(-3).map((v) => clipped(String(v), 140) ?? "").filter(Boolean);
+  }
+  for (const key of ["learnedMechanics", "levelStrategy", "levelProgress"] as const) {
+    const value = clipped(memory[key], 500);
+    if (value) out[key] = value;
+  }
+  return out;
+}
+
 /** Build the untrusted-wrapped observation text sent to a decision model. */
 export function buildDecisionUserText(
   input: BoundedObservationContext,
   options: { includeGoal?: boolean } = {},
 ): string {
   const observationPayload: Record<string, unknown> = {
-    title: input.observation.title,
-    url: input.observation.url,
-    textSummary: input.observation.textSummary,
+    title: clipped(input.observation.title, 200) ?? "",
+    url: clipped(input.observation.url, 300) ?? "",
+    textSummary: clipped(input.observation.textSummary, 1500) ?? "",
     viewportCss: input.observation.viewportCss,
   };
   // Never serialize a probe placeholder when the observation has no probe (e.g. visual-only mode).
@@ -119,7 +166,7 @@ export function buildDecisionUserText(
     `Step: ${input.stepIndex}/${input.maxSteps}`,
     `allowReload: ${input.allowReload}`,
     `observationId: ${input.observation.observationId}`,
-    `Memory (trusted summary): ${JSON.stringify(input.memory)}`,
+    `Memory (trusted summary): ${JSON.stringify(compactMemoryForPrompt(input.memory))}`,
     `Observation:`,
     untrusted,
     `Return JSON only.`,
@@ -324,10 +371,60 @@ export class OpenAICompatProvider implements ModelProvider {
     const maxRetries = this.options.maxRetries ?? 2;
     const timeoutMs = this.options.timeoutMs ?? 90000;
     const maxRetryDelay = this.options.maxRetryDelayMs ?? 5000;
+    const maxOutputTokens = this.options.maxOutputTokens ?? 2048;
+    const costCapEnabled = this.options.costCapUsd !== undefined;
+    const prices = {
+      inputPrice: this.options.inputPrice,
+      outputPrice: this.options.outputPrice,
+      cacheReadPrice: this.options.cacheReadPrice,
+    };
+
+    // Under a hard cost cap every request must be bounded before any fetch by
+    // a reservation equal to the maximum possible request cost: the verified
+    // context window for prompt tokens plus the bounded completion allowance.
+    let maxRequestCostUsd: number | undefined;
+    if (costCapEnabled) {
+      if (!input.modelBudget) {
+        throw new ProviderError(
+          "Cost cap configured but no model budget gate was provided; refusing request",
+          { code: "cost_limit" },
+        );
+      }
+      if (!Number.isInteger(maxOutputTokens) || maxOutputTokens <= 0) {
+        throw new ProviderError(
+          "Cost cap configured but maxOutputTokens is not a positive integer; refusing request",
+          { code: "cost_limit" },
+        );
+      }
+      const contextSize = this.options.contextSize;
+      if (typeof contextSize !== "number" || !Number.isFinite(contextSize) || contextSize <= 0) {
+        throw new ProviderError(
+          "Cost cap configured but model contextSize is missing/invalid; cannot bound request cost, refusing request",
+          { code: "cost_limit" },
+        );
+      }
+      const bound = computeCostUsd(
+        { promptTokens: contextSize, completionTokens: maxOutputTokens },
+        prices,
+      );
+      if (bound === null) {
+        throw new ProviderError(
+          "Cost cap configured but model pricing is incomplete; refusing request",
+          { code: "cost_limit" },
+        );
+      }
+      maxRequestCostUsd = bound;
+    }
 
     let history = this.conversations.get(input.runId);
-    if (!history || history.length >= 58) {
-      const openingText = [`Goal: ${input.goal}`, ...(input.projectAnalysisSummary ? [`Project analysis: ${input.projectAnalysisSummary}`] : [])].join("\n");
+    if (!history) {
+      // Stable system/goal/constraints prefix. Project analysis is only passed
+      // for explicit source-aware observation modes (visual-only stays black-box).
+      const openingText = [
+        `Goal: ${input.goal}`,
+        `Constraints: allowedActions=${input.allowedActions.join(",")}; allowReload=${input.allowReload}; black-box visual gameplay only.`,
+        ...(input.projectAnalysisSummary ? [`Project analysis (authorized source-aware mode): ${input.projectAnalysisSummary}`] : []),
+      ].join("\n");
       history = [
         { role: "system", content: buildDecisionSystemPrompt(this.options.language) },
         { role: "user", content: [{ type: "text", text: openingText }] },
@@ -341,22 +438,53 @@ export class OpenAICompatProvider implements ModelProvider {
       userContent.push({ type: "image_url", image_url: { url: input.screenshotDataUrl } });
     }
     history.push({ role: "user", content: userContent });
+    // Bound the sent history (stable prefix + at most 5 recent turns); drop
+    // oldest user/assistant pairs before sending so requests never grow.
+    const trimHistory = (): void => {
+      const maxHistoryMessages = 12;
+      let excess = history!.length - maxHistoryMessages;
+      if (excess <= 0) return;
+      if (excess % 2 !== 0) excess += 1;
+      const remove = Math.min(excess, Math.max(0, history!.length - 3));
+      history!.splice(2, remove);
+    };
+    trimHistory();
 
     const body = {
       model: this.options.model,
       temperature: 0,
       messages: history,
+      ...(costCapEnabled ? { max_tokens: maxOutputTokens } : {}),
     };
+    const admissionCostUsd = costCapEnabled ? maxRequestCostUsd : undefined;
 
     let lastError: ProviderError | null = null;
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
       if (signal?.aborted) throw new ProviderError("aborted", { code: "aborted" });
-      const budget = input.modelBudget?.consumeAttempt();
+      const budget = input.modelBudget?.consumeAttempt(admissionCostUsd);
       if (budget && !budget.ok) {
         throw new ProviderError(`Model budget exhausted: ${budget.detail}`, {
-          code: budget.reason === "time_limit" ? "time_limit" : "budget_exhausted",
+          code: budget.reason === "time_limit"
+            ? "time_limit"
+            : budget.reason === "cost_limit"
+              ? "cost_limit"
+              : "budget_exhausted",
         });
       }
+      // Hard-cap reservation mode: the gate returned the reserved amount and
+      // expects this attempt to be settled exactly once (known cost or null).
+      const reservedCostUsd = budget?.ok ? budget.reservedCostUsd : undefined;
+      const reservationMode = reservedCostUsd !== undefined;
+      let settled = false;
+      let settledViaGate = false;
+      const settleOnce = (actualCostUsd: number | null): void => {
+        if (!reservationMode || settled) return;
+        settled = true;
+        if (input.modelBudget?.settleAttempt) {
+          input.modelBudget.settleAttempt(reservedCostUsd, actualCostUsd, budget?.ok ? budget.attemptId : undefined);
+          settledViaGate = true;
+        }
+      };
       const controller = new AbortController();
       const onAbort = () => controller.abort();
       signal?.addEventListener("abort", onAbort, { once: true });
@@ -372,6 +500,7 @@ export class OpenAICompatProvider implements ModelProvider {
         });
 
         if (res.status === 429 || res.status >= 500) {
+          settleOnce(null);
           const retryAfter = parseRetryAfter(res.headers.get("retry-after"));
           const backoff = Math.min(maxRetryDelay, retryAfter ?? 400 * Math.pow(2, attempt));
           lastError = new ProviderError(`Model endpoint returned ${res.status}`, {
@@ -386,6 +515,7 @@ export class OpenAICompatProvider implements ModelProvider {
           throw lastError;
         }
         if (!res.ok) {
+          settleOnce(null);
           throw new ProviderError(`Model endpoint returned ${res.status}`, {
             code: "http_error",
             status: res.status,
@@ -412,27 +542,30 @@ export class OpenAICompatProvider implements ModelProvider {
         const cacheReadTokens =
           json.usage?.prompt_tokens_details?.cached_tokens ??
           json.usage?.prompt_cache_hit_tokens;
+        const computedCost = computeCostUsd(
+          {
+            promptTokens: json.usage?.prompt_tokens,
+            completionTokens: json.usage?.completion_tokens,
+            cacheReadTokens,
+          },
+          prices,
+        );
+        // Complete reported usage settles the reservation with its real cost;
+        // missing/incomplete usage settles null (retaining the reservation as
+        // unresolved possible spend instead of assuming $0).
+        settleOnce(computedCost);
         const usage = {
           promptTokens: json.usage?.prompt_tokens,
           completionTokens: json.usage?.completion_tokens,
           cacheReadTokens,
-          costUsd: computeCostUsd(
-            {
-              promptTokens: json.usage?.prompt_tokens,
-              completionTokens: json.usage?.completion_tokens,
-              cacheReadTokens,
-            },
-            {
-              inputPrice: this.options.inputPrice,
-              outputPrice: this.options.outputPrice,
-              cacheReadPrice: this.options.cacheReadPrice,
-            },
-          ),
+          costUsd: computedCost,
+          costKind: (computedCost === null ? "unknown" : "estimate") as "unknown" | "estimate",
+          inputBytes: Buffer.byteLength(JSON.stringify(body), "utf8"),
+          ...(settledViaGate ? { budgetSettled: true } : {}),
         };
         const parsedDecision = parseModelOutput(content, input.allowReload);
         history.push({ role: "assistant", content });
-        const turnStart = Math.max(2, history.length - 58);
-        if (turnStart > 2) history.splice(2, turnStart - 2);
+        trimHistory();
         for (let i = 2; i < history.length; i++) {
           const item = history[i];
           if (item?.role === "user" && Array.isArray(item.content)) {
@@ -445,6 +578,9 @@ export class OpenAICompatProvider implements ModelProvider {
         }
         return { ...parsedDecision, usage };
       } catch (err) {
+        // Any failed/timeout/aborted/malformed attempt keeps its reservation
+        // unresolved unless it was already settled above.
+        settleOnce(null);
         if (err instanceof ProviderError) {
           if (err.code === "aborted") throw err;
           lastError = err;
@@ -465,6 +601,7 @@ export class OpenAICompatProvider implements ModelProvider {
         }
         throw lastError;
       } finally {
+        settleOnce(null);
         clearTimeout(timer);
         signal?.removeEventListener("abort", onAbort);
       }

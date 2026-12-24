@@ -6,6 +6,13 @@ import { pipeline } from "node:stream/promises";
 import zlib from "node:zlib";
 import type { TimelineEvent, TimelineEventInput } from "../contracts/timeline.js";
 
+export {
+  TimelineTail,
+  type TimelinePollResult,
+  type TimelineTailOptions,
+  type TimelineTailStats,
+} from "./timeline-tail.js";
+
 async function renameOverwrite(tmp: string, dest: string): Promise<void> {
   try {
     await fs.promises.rename(tmp, dest);
@@ -62,8 +69,44 @@ export class TimelineRecorder {
   seedEvents(events: TimelineEvent[]): number {
     if (this.fd === null) throw new Error("Timeline recorder already finalized");
     let seeded = 0;
+    let seededAction = 0;
+    let seededObservation = 0;
+    // Remap seeded action/observation IDs so prior-lineage events can never
+    // collide with this run's fresh `act_0000...` / `obs_000001...` IDs.
+    // Keys include the source runId so even older nested resumes stay unique.
+    const actionQueues = new Map<string, string[]>();
+    const observationMap = new Map<string, string>();
+    const allocActionId = (): string => `act_h${String(seededAction++).padStart(4, "0")}`;
+    const allocObservationId = (): string => `obs_h${String(seededObservation++).padStart(6, "0")}`;
     for (const prev of events) {
-      const event = { ...prev, seq: this.seq } as TimelineEvent;
+      const raw = { ...prev } as Record<string, unknown>;
+      const sourceRun = typeof raw["runId"] === "string" ? raw["runId"] : "seed";
+      if (raw["type"] === "action.intent" && typeof raw["actionId"] === "string") {
+        const key = `${sourceRun}:${raw["actionId"]}`;
+        const newId = allocActionId();
+        const queue = actionQueues.get(key) ?? [];
+        queue.push(newId);
+        actionQueues.set(key, queue);
+        raw["actionId"] = newId;
+      } else if (raw["type"] === "action.result" && typeof raw["actionId"] === "string") {
+        const key = `${sourceRun}:${raw["actionId"]}`;
+        const queue = actionQueues.get(key);
+        const newId = queue && queue.length > 0 ? queue.shift()! : allocActionId();
+        if (queue) actionQueues.set(key, queue);
+        raw["actionId"] = newId;
+        for (const field of ["observationBefore", "observationAfter"] as const) {
+          const obsRef = raw[field];
+          if (typeof obsRef === "string") {
+            const mapped = observationMap.get(`${sourceRun}:${obsRef}`);
+            if (mapped) raw[field] = mapped;
+          }
+        }
+      } else if (raw["type"] === "observation.captured" && typeof raw["observationId"] === "string") {
+        const newId = allocObservationId();
+        observationMap.set(`${sourceRun}:${raw["observationId"]}`, newId);
+        raw["observationId"] = newId;
+      }
+      const event = { ...raw, seq: this.seq } as TimelineEvent;
       const line = `${JSON.stringify(event)}\n`;
       const lineBytes = Buffer.byteLength(line, "utf8");
       if (this.bytesWritten + lineBytes > this.maxBytes) {

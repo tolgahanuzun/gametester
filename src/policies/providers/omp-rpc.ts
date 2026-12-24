@@ -17,12 +17,48 @@ export interface OmpCommand {
   shell: boolean;
 }
 
-/** Resolve the local OMP executable. GAMETESTER_OMP_BIN/ARGS allow test/alternate installs. */
-export function resolveOmpCommand(mode: "json" | "rpc"): OmpCommand {
+export interface OmpRpcCommandOptions {
+  /** Decision system prompt passed via `--system-prompt` (rpc default mode only). */
+  systemPrompt?: string;
+  /** `provider/model` passed via `--model` (rpc default mode only). */
+  model?: string;
+  /** Thinking level passed via `--thinking` (rpc default mode only). */
+  thinkingLevel?: string;
+  /** Host budget cap (USD) passed via `--max-cost` when finite (rpc default mode only). */
+  maxCostUsd?: number | null;
+}
+
+/**
+ * Headless, isolation-first argv for decision RPC mode (tested with OMP 19.7.0,
+ * protocol v1). Decision mode must never grant filesystem/shell/browser/CDP/eval
+ * or global-session tools, so every discovery/tool surface is disabled and the
+ * decision contract is supplied explicitly as the system prompt.
+ */
+const RPC_ISOLATION_ARGS = [
+  "--no-ui",
+  "--no-session",
+  "--no-extensions",
+  "--no-skills",
+  "--no-rules",
+  "--no-context-files",
+  "--no-lsp",
+  "--no-title",
+  "--offline",
+  "--no-tools",
+] as const;
+
+/**
+ * Resolve the local OMP executable and argv.
+ * GAMETESTER_OMP_BIN/GAMETESTER_OMP_ARGS allow test/alternate installs; when
+ * GAMETESTER_OMP_ARGS is set only `--mode <mode>` is appended if missing, so
+ * node-based mock scripts keep working. Analysis ("json") mode stays read-only.
+ */
+export function resolveOmpCommand(mode: "json" | "rpc", options: OmpRpcCommandOptions = {}): OmpCommand {
   const configured = process.env.GAMETESTER_OMP_BIN?.trim();
   const command = configured || (process.platform === "win32" ? "omp.exe" : "omp");
-  let baseArgs: string[];
   const rawArgs = process.env.GAMETESTER_OMP_ARGS;
+  const hasOverrideArgs = Boolean(rawArgs);
+  let baseArgs: string[];
   if (rawArgs) {
     try {
       const parsed: unknown = JSON.parse(rawArgs);
@@ -30,14 +66,39 @@ export function resolveOmpCommand(mode: "json" | "rpc"): OmpCommand {
     } catch {
       baseArgs = [];
     }
-  } else {
+  } else if (mode === "json") {
     // Analysis mode is read-only: only inspect files and grep/glob without loading MCP/LSP/extensions.
-    baseArgs = mode === "json" ? ["--no-tools", "--tools", "read,grep,glob"] : [];
+    baseArgs = ["--no-tools", "--tools", "read,grep,glob"];
+  } else {
+    baseArgs = ["--mode", "rpc", ...RPC_ISOLATION_ARGS];
   }
   const hasMode = baseArgs.some((a) => a === "--mode" || a.startsWith("--mode="));
   const args = [...baseArgs];
   if (!hasMode) args.push("--mode", mode);
-  if (mode === "json" && !args.some((a) => a === "--no-session")) args.push("--no-session");
+  if (mode === "json") {
+    if (!args.some((a) => a === "--no-session")) args.push("--no-session");
+  } else if (!hasOverrideArgs) {
+    if (
+      options.systemPrompt !== undefined &&
+      !args.some((a) => a === "--system-prompt" || a.startsWith("--system-prompt="))
+    ) {
+      args.push("--system-prompt", options.systemPrompt);
+    }
+    if (options.model && !args.some((a) => a === "--model" || a.startsWith("--model="))) {
+      args.push("--model", options.model);
+    }
+    if (options.thinkingLevel && !args.some((a) => a === "--thinking" || a.startsWith("--thinking="))) {
+      args.push("--thinking", options.thinkingLevel);
+    }
+    if (
+      typeof options.maxCostUsd === "number" &&
+      Number.isFinite(options.maxCostUsd) &&
+      options.maxCostUsd >= 0 &&
+      !args.some((a) => a === "--max-cost" || a.startsWith("--max-cost="))
+    ) {
+      args.push("--max-cost", String(options.maxCostUsd));
+    }
+  }
   const shell = process.platform === "win32" && /\.(cmd|bat)$/i.test(command);
   return { command, args, shell };
 }

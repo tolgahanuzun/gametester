@@ -26,15 +26,22 @@ export function resolveScenarioSteps(scenario: Scenario, baseDir: string): Route
 export class ReplayPolicy implements PlayPolicy {
   readonly name = "replay";
   private cursor = 0;
+  private readonly boundaries: Set<number>;
 
-  constructor(private readonly steps: RouteStep[]) {}
+  constructor(
+    private readonly steps: RouteStep[],
+    sessionBoundaries: readonly number[] = [],
+  ) {
+    this.boundaries = new Set(sessionBoundaries);
+  }
 
   get totalSteps(): number {
     return this.steps.length;
   }
 
   async decide(_ctx: PolicyContext): Promise<PolicyDecision> {
-    const step = this.steps[this.cursor];
+    const stepIndex = this.cursor;
+    const step = this.steps[stepIndex];
     if (!step) {
       return { plan: [], done: true, source: "replay" };
     }
@@ -44,6 +51,9 @@ export class ReplayPolicy implements PlayPolicy {
         {
           spec: step.action,
           postcondition: step.postcondition,
+          ...(step.expectedVisualChange !== undefined ? { expectedVisualChange: step.expectedVisualChange } : {}),
+          ...(step.timing ? { recordedTiming: step.timing } : {}),
+          ...(this.boundaries.has(stepIndex) ? { reloadBefore: true } : {}),
           description: step.description ?? `step ${this.cursor}/${this.steps.length} ${step.action.kind}`,
           screenshot: step.screenshot,
         },

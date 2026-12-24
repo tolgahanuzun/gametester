@@ -362,7 +362,8 @@ describe("GT-06 model budget accounting and hard deadline", () => {
     const run = await waitForTerminal(project.service, started.run.runId, 60000);
     expect(project.requests).toHaveLength(2);
     expect(run.state).toBe("completed");
-    expect(run.stopReason).toBe("goal_completed");
+    expect(run.stopReason).toBe("exploration_completed");
+    expect(run.goalVerification).toBe("not_configured");
     expect(run.modelCallsCount).toBe(1);
     const metrics = JSON.parse(
       fs.readFileSync(path.join(project.dir, "runs", run.runId, "metrics.json"), "utf-8"),

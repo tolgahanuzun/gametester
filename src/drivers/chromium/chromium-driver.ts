@@ -44,8 +44,14 @@ export interface ChromiumDriverOptions {
   /** Optional local storageState JSON path to restore game progress on resume. */
   storageStatePath?: string;
   allowReload?: boolean;
+  /** Encode a model-sized frame only when a vision model is expected (default true for direct driver use). */
+  captureModelFrame?: boolean;
   launchTimeoutMs?: number;
   readyTimeoutMs?: number;
+  /** Replay virtual clock: preserve recorded timing via Playwright clock fast-forward. */
+  replayVirtualClock?: boolean;
+  /** Recorded wall time for the first session, when available. */
+  replayStartTimeMs?: number;
 }
 
 interface DomSnapshot {
@@ -139,9 +145,12 @@ export class ChromiumDriver implements BrowserDriver {
   private latestObservationId: string | null = null;
   private perfTimer: NodeJS.Timeout | null = null;
   private storageTimer: NodeJS.Timeout | null = null;
+  private replayClockPaused = false;
   private perfLast: PerfSamplePayload | null = null;
   private starting = false;
   private latestFramePng: Buffer | null = null;
+  private latestModelFrameDataUrl: string | null = null;
+  private lastObserveTiming: { captureMs: number; encodeMs: number; frameBytes: number } | null = null;
   private webglLostSeen = 0;
 
   constructor(private readonly options: ChromiumDriverOptions) {
@@ -173,7 +182,19 @@ export class ChromiumDriver implements BrowserDriver {
     };
   }
 
+  /** Model-sized JPEG frame derived from the same capture as the archived evidence. */
   getLatestFrameDataUrl(maxBytes = 2_000_000): string | null {
+    const frame = this.latestModelFrameDataUrl;
+    if (!frame || frame.length > maxBytes) return null;
+    return frame;
+  }
+
+  getLatestObserveTiming(): { captureMs: number; encodeMs: number; frameBytes: number } | null {
+    return this.lastObserveTiming;
+  }
+
+  /** Full-resolution CSS-pixel PNG fallback, bounded by maxBytes. */
+  getLatestFullFrameDataUrl(maxBytes = 2_000_000): string | null {
     const png = this.latestFramePng;
     if (!png || png.byteLength > maxBytes) return null;
     return `data:image/png;base64,${png.toString("base64")}`;
@@ -396,6 +417,9 @@ export class ChromiumDriver implements BrowserDriver {
 
     const page = await raceAbort(context.newPage(), signal);
     this.page = page;
+    if (this.options.replayVirtualClock) {
+      await page.clock.install(this.options.replayStartTimeMs === undefined ? undefined : { time: this.options.replayStartTimeMs });
+    }
     // Isolate popups opened by the game (the main page is already assigned).
     context.on("page", (p) => {
       if (p !== this.page) void p.close().catch(() => {});
@@ -527,30 +551,28 @@ export class ChromiumDriver implements BrowserDriver {
     const observationId = `obs_${String(this.seq).padStart(6, "0")}`;
     const snap = await raceAbort(page.evaluate(DOM_SNAPSHOT_FN, INTERACTIVE_SELECTOR), signal);
     const viewportCss = page.viewportSize() ?? this.options.profile.viewport;
+    // Single browser capture per observation: the archived thumbnail, hashes,
+    // pixel sample and model-sized frame are all derived from this same PNG,
+    // so model input can never refer to a different frame than the evidence.
+    const captureModelFrame = this.options.captureModelFrame !== false;
+    const captureStarted = performance.now();
     const pngBuffer = await raceAbort(page.screenshot({ type: "png", scale: "css" }), signal);
-    this.latestFramePng = pngBuffer;
-    let webpBuffer: Buffer | undefined;
-    if (this.cdp) {
-      try {
-        const res = await raceAbort(
-          this.cdp.send("Page.captureScreenshot", {
-            format: "webp",
-            quality: 58,
-            optimizeForSpeed: true,
-          }) as Promise<{ data: string }>,
-          signal,
-        );
-        if (res?.data) webpBuffer = Buffer.from(res.data, "base64");
-      } catch {
-        /* fallback to JPEG thumbnail */
-      }
-    }
+    const captureMs = performance.now() - captureStarted;
+    this.latestFramePng = captureModelFrame ? pngBuffer : null;
+    const encodeStarted = performance.now();
     const saved = this.screenshots.savePng(pngBuffer, {
       observationId,
       seq: this.seq,
       critical: options.critical,
-      webpBuffer,
+      includeModelFrame: captureModelFrame,
     });
+    const encodeMs = performance.now() - encodeStarted;
+    this.lastObserveTiming = {
+      captureMs: Math.round(captureMs),
+      encodeMs: Math.round(encodeMs),
+      frameBytes: saved.modelFrame?.dataUrl.length ?? 0,
+    };
+    this.latestModelFrameDataUrl = saved.modelFrame?.dataUrl ?? null;
     const webglLost = await raceAbort(
       page
         .evaluate(() => {
@@ -648,6 +670,61 @@ export class ChromiumDriver implements BrowserDriver {
       await this.releaseInputs().catch(() => {});
       throw err;
     }
+  }
+
+  /** Pause the replay virtual clock at the current fake time (baseline = initial observation). */
+  async pauseReplayClock(): Promise<void> {
+    if (!this.options.replayVirtualClock || !this.page || this.replayClockPaused) return;
+    const now = await this.page.evaluate(() => Date.now());
+    await this.page.clock.pauseAt(now);
+    this.replayClockPaused = true;
+  }
+
+  /** Resume the replay virtual clock so page load/readiness runs naturally. */
+  async resumeReplayClock(): Promise<void> {
+    if (!this.options.replayVirtualClock || !this.page || !this.replayClockPaused) return;
+    await this.page.clock.resume();
+    this.replayClockPaused = false;
+  }
+
+  /** Current replay virtual-clock timestamp (ms). */
+  async currentReplayClockMs(): Promise<number> {
+    if (!this.page) return 0;
+    return await this.page.evaluate(() => Date.now());
+  }
+
+  /** Restore a recorded session's calendar time before its page reload. */
+  async setReplayClockTime(timeMs: number): Promise<void> {
+    if (!this.options.replayVirtualClock || !this.page) return;
+    await this.page.clock.setSystemTime(timeMs);
+  }
+
+  /** Advance virtual page time in small steps (preserves timers/animations without real-hour waits). */
+  async advanceReplayClock(ms: number): Promise<void> {
+    if (!this.options.replayVirtualClock || !this.page) return;
+    let remaining = Math.max(0, Math.round(ms));
+    while (remaining > 0) {
+      const chunk = Math.min(remaining, 50);
+      await this.page.clock.fastForward(chunk);
+      remaining -= chunk;
+    }
+  }
+
+  /** Reload for an exported-route resume boundary (fresh page, persisted storage). */
+  async reloadForSessionBoundary(signal?: AbortSignal): Promise<void> {
+    const page = this.requirePage();
+    if (this.options.replayVirtualClock) await this.resumeReplayClock();
+    await this.releaseInputs();
+    await raceAbort(
+      page.reload({ waitUntil: "domcontentloaded", timeout: 20000 }),
+      signal,
+    );
+    const readiness = await waitForReady(page, this.options.readyTimeoutMs ?? 8000, signal);
+    if (!readiness.ready) {
+      throw new TargetUnreachableError(`Target not ready after replay session reload: ${readiness.detail}`);
+    }
+    await sleep(100, signal);
+    this.assertSafeLocation();
   }
 
   async checkPostcondition(

@@ -127,8 +127,9 @@ Open `http://127.0.0.1:4317` in your browser. Features:
 
 Security notes:
 
-- The server binds only to `127.0.0.1`; `--host 0.0.0.0` is rejected with an error.
-- All requests must send a `Host` header of `127.0.0.1:<port>` or `localhost:<port>`.
+- The server binds only to `127.0.0.1` by default; `--host 0.0.0.0` without `--allow-lan` is rejected with an error. `npm run serve` also binds loopback only.
+- LAN mode is opt-in with `--allow-lan` (for example `node dist/cli/index.js --data-dir "$DATA_DIR" ui --allow-lan --port 4317` or `npm run serve -- --allow-lan`). It is intended only for trusted private networks. Host and Origin checks reduce cross-site and DNS-rebinding risk but are not authentication, and the UI has no login or user isolation.
+- In loopback mode all requests must send a `Host` header of `127.0.0.1:<port>` or `localhost:<port>`.
 - `POST` requests validate `Origin` (when present) and `Sec-Fetch-Site`, require `Content-Type: application/json`, and cap the body at 64 KiB.
 - Artifact access is allowed only for an `artifactId` registered to that run in SQLite, with realpath containment verification.
 - `--port 0` selects an ephemeral port; the assigned URL is printed to stdout as JSON.

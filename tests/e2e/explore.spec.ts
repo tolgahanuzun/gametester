@@ -169,7 +169,8 @@ describe("explore policy with model providers", () => {
     expect(run.state).toBe("completed");
     // No terminalPostcondition: a model "done" alone cannot prove the goal.
     expect(run.verdict).toBe("partial");
-    expect(run.stopReason).toBe("goal_completed");
+    expect(run.stopReason).toBe("exploration_completed");
+    expect(run.goalVerification).toBe("not_configured");
     expect(run.modelCallsCount).toBe(2);
     expect(ctx.requests).toBe(3);
     expect(ctx.requestTimes[1]! - ctx.requestTimes[0]!).toBeGreaterThanOrEqual(850);

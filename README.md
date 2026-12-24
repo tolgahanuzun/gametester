@@ -66,7 +66,9 @@ Start the worker in one terminal, then run:
 gameplay-qa --data-dir .gameplay-qa ui --port 4317
 ```
 
-Open the printed `http://127.0.0.1:<port>` URL. The UI can start and cancel runs, display live status and timelines, inspect findings and registered evidence, and download report archives. Port `0` requests an ephemeral port. The server binds only to loopback and validates Host and Origin headers.
+Open the printed `http://127.0.0.1:<port>` URL. The UI can start and cancel runs, display live status and timelines, inspect findings and registered evidence, and download report archives. Port `0` requests an ephemeral port. The server binds only to loopback (`npm run serve` also binds loopback only) and validates Host and Origin headers.
+
+LAN mode is opt-in with `gameplay-qa ui --allow-lan` (or `npm run serve -- --allow-lan`). Use it only on a trusted private network: Host and Origin checks reduce cross-site and DNS-rebinding risk but are not authentication, and there is no login or user isolation.
 
 ## MCP over stdio
 
@@ -85,9 +87,29 @@ Configure an MCP client to launch the built CLI:
 
 Use an absolute path to the CLI entry point in client configurations. The worker must be running separately to execute runs. Standard output is reserved for JSON-RPC; diagnostics are written to standard error.
 
+
+## Reliability, goals and budgets
+
+- **Goal verification is separate from execution status and verdict.** Runs persist `goalVerification` (`not_configured`, `verified_pass`, `verified_fail`, `not_verified`) alongside `state`, `stopReason` and `verdict`. Exploration that ends without an independent terminal verifier closes as `exploration_completed` + `partial`, never a verified PASS. `pixelChanged` is a transition check only and can never prove a terminal game goal.
+- **Exported routes replay the full resumed lineage and stop on divergence.** Recorded timelines remap seeded action/observation IDs on resume; exported routes include `startState` and per-step `expectedVisualChange`. Replay checks the start state and each recorded transition, stops with `replay_diverged` and an evidence-backed finding on the first mismatch instead of continuing silently.
+- **Independent budgets.** Playtime presets cap wall time, actions, model decisions (`maxModelCalls`), real provider attempts including retries (`maxModelAttempts`), optional hard USD cost (`maxCostUsd`) and artifacts separately. Choosing a longer playtime never increases model decisions, attempts or spending. Unknown pricing/cost is reported as unknown (not `$0`). A hard cost cap reserves the verified maximum request cost (`contextSize` + `maxOutputTokens` + known prices) before every attempt, settles reported usage, and retains failed/unreported attempts as unresolved spend; without a provable bound or (for OMP internal calls) it fails closed. Resume and failed-only batch reruns preserve the frozen model lineage and cumulative consumption.
+- **Frozen credentials and consent.** Enqueue freezes provider/model/endpoint, pricing only on an exact identity match, external-transfer consent and a domain-separated credential fingerprint (never the raw secret). Rotation, deletion, environment-variable replacement, frozen connection change or consent revocation fails explicitly with zero provider requests; an active profile switch alone does not invalidate an unchanged frozen connection.
+- **Bounded shutdown.** The worker stops claiming new work on the first signal and drains active runs for `--shutdown-grace-ms` (default 10 s); a second signal (or grace expiry) cancels only that worker's active runs through their own AbortControllers, preserving queued jobs and finalizing cancelled/interrupted evidence within a bounded escalation window.
+- **Live timeline streaming** uses an incremental byte-cursor reader per SSE connection (bounded bytes/events per poll, backpressure, reconnect via `afterSeq`/`Last-Event-ID`, and gzip finalization handling).
+- **Analysis cache** is keyed by project, immutable build/content digest, analyzer/method version, provider/model/config, prompt/schema revision and external-transfer consent. Mutable URL targets use a content snapshot plus TTL. Use the “Analyze again (ignore cache)” button or `?refresh=1` to force reanalysis; corrupt or missing cache never triggers an automatic paid call.
+
+## Benchmarks
+
+```bash
+npm run benchmark              # local mock providers only (no paid requests)
+npm run benchmark:timeline     # synthetic incremental timeline benchmark
+```
+
+See [docs/benchmark.md](docs/benchmark.md) and [docs/omp-rpc.md](docs/omp-rpc.md) (supported OMP 19.7.0 RPC protocol v1 and opt-in real smoke).
+
 ## Security model
 
-Targets must be declared in a validated manifest. Browser egress is constrained by an origin allowlist; every HTTP(S) redirect hop is validated before it is fetched, and private, loopback, and metadata addresses are blocked for remote HTTPS targets. Runs execute from an immutable snapshot captured at `start_run`. The local UI binds to `127.0.0.1`; artifact access is limited to registered artifacts with filesystem containment checks. Model and page content cannot issue arbitrary navigation, evaluate code, execute shell commands, or read arbitrary files. Secrets are redacted from supported output paths, and browser storage state is not packaged. See [SECURITY.md](SECURITY.md) and the [threat model](docs/security-threat-model.md).
+Targets must be declared in a validated manifest. Browser egress is constrained by an origin allowlist; every HTTP(S) redirect hop is validated before it is fetched, and private, loopback, and metadata addresses are blocked for remote HTTPS targets. Runs execute from an immutable snapshot captured at `start_run`. The local UI binds to `127.0.0.1` by default; opt-in LAN mode (`--allow-lan`) is intended for trusted private networks only, and Host/Origin validation is not authentication. Artifact access is limited to registered artifacts with filesystem containment checks. Model and page content cannot issue arbitrary navigation, evaluate code, execute shell commands, or read arbitrary files. Secrets are redacted from supported output paths, and browser storage state is not packaged. See [SECURITY.md](SECURITY.md) and the [threat model](docs/security-threat-model.md).
 
 ## Documentation
 
@@ -95,6 +117,8 @@ Targets must be declared in a validated manifest. Browser egress is constrained 
 - [Architecture](docs/architecture.md)
 - [Input contract](docs/input-contract.md)
 - [Example report](docs/example-report.md)
+- [Benchmarks](docs/benchmark.md)
+- [OMP RPC integration](docs/omp-rpc.md)
 
 ## License
 

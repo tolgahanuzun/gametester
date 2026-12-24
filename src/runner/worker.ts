@@ -1,5 +1,5 @@
 import crypto from "node:crypto";
-import { isTerminalState } from "../contracts/run.js";
+import { isTerminalState, type Run } from "../contracts/run.js";
 import { executeRun } from "./executor.js";
 import { PlaytestService } from "./service.js";
 
@@ -12,12 +12,28 @@ export interface WorkerOptions {
   headless?: boolean;
   workerId?: string;
   log?: (line: string) => void;
+  /** Grace period after the first stop signal before active runs are cancelled. */
+  shutdownGraceMs?: number;
+  /** Additional bounded wait after cancellation escalation for evidence finalization. */
+  escalationGraceMs?: number;
+}
+
+export interface WorkerStopOptions {
+  /** Second signal / operator escalation: cancel active runs immediately. */
+  immediate?: boolean;
 }
 
 export interface WorkerHandle {
   workerId: string;
-  stop(): Promise<void>;
+  stop(options?: WorkerStopOptions): Promise<void>;
+  cancelActive(): void;
   done: Promise<void>;
+}
+
+interface ActiveRun {
+  runId: string;
+  controller: AbortController;
+  promise: Promise<void>;
 }
 
 function sleep(ms: number): Promise<void> {
@@ -29,6 +45,16 @@ function sleep(ms: number): Promise<void> {
  * profile-scoped lease + generation fence, executes them in a Chromium driver,
  * renews the lease while running, recovers expired leases (worker_lost) and
  * honors cancel requests via AbortController.
+ *
+ * Shutdown semantics:
+ * - first signal stops claiming new work and drains active runs for up to
+ *   `shutdownGraceMs` (default 10s);
+ * - if the grace period expires, or on a second signal / `cancelActive()`,
+ *   active runs owned by this worker are cancelled via their own
+ *   AbortController and cancel_requested flag (never by killing unrelated
+ *   processes). Each cancelled run still finalizes status/findings/evidence;
+ * - the worker waits up to `escalationGraceMs` (default 15s) more before
+ *   returning control, keeping total shutdown bounded.
  */
 export function startWorker(options: WorkerOptions = {}): WorkerHandle {
   const service = new PlaytestService({ dataDir: options.dataDir });
@@ -37,10 +63,14 @@ export function startWorker(options: WorkerOptions = {}): WorkerHandle {
     options.workerId ?? `wrk_${process.pid}_${crypto.randomBytes(4).toString("hex")}`;
   const pollMs = Math.max(20, options.pollMs ?? 250);
   const leaseTtlMs = Math.max(500, options.leaseTtlMs ?? 5000);
+  const shutdownGraceMs = Math.max(100, options.shutdownGraceMs ?? 10_000);
+  const escalationGraceMs = Math.max(100, options.escalationGraceMs ?? 15_000);
   const concurrency = Math.max(1, Math.min(4, Math.floor(options.concurrency ?? 1)));
   const log = options.log ?? (() => {});
   let stopping = false;
   let lastRecover = 0;
+  let doneSettled = false;
+  const active = new Set<ActiveRun>();
 
   store.registerWorker(workerId, process.pid);
   const heartbeat = setInterval(() => {
@@ -52,7 +82,18 @@ export function startWorker(options: WorkerOptions = {}): WorkerHandle {
   }, 1000);
   heartbeat.unref?.();
 
-  const runClaimed = async (run: NonNullable<ReturnType<typeof store.claimNextRun>>) => {
+  const cancelActive = (): void => {
+    for (const entry of active) {
+      try {
+        store.requestCancel(entry.runId);
+      } catch {
+        /* best effort persisted cancel request */
+      }
+      entry.controller.abort();
+    }
+  };
+
+  const runClaimed = async (run: Run, controller: AbortController) => {
     log(`claimed run ${run.runId} (${run.projectId}/${run.scenarioId}, profile=${run.profileId})`);
     try {
       const snapshot = store.getRunSnapshot(run.runId);
@@ -70,6 +111,7 @@ export function startWorker(options: WorkerOptions = {}): WorkerHandle {
         leaseGeneration: run.leaseGeneration,
         leaseTtlMs,
         headless: options.headless ?? true,
+        signal: controller.signal,
       });
       log(
         `finished run ${run.runId}: state=${result.run.state} verdict=${result.run.verdict} stop=${result.run.stopReason} findings=${result.findings.length}`,
@@ -86,6 +128,7 @@ export function startWorker(options: WorkerOptions = {}): WorkerHandle {
               state: "failed",
               verdict: "inconclusive",
               stopReason: "harness_error",
+              goalVerification: "not_verified",
               finishedAt: new Date().toISOString(),
               errorMessage: msg,
             },
@@ -110,7 +153,6 @@ export function startWorker(options: WorkerOptions = {}): WorkerHandle {
   };
 
   const done = (async () => {
-    const active = new Set<Promise<void>>();
     try {
       while (!stopping) {
         const now = Date.now();
@@ -142,26 +184,43 @@ export function startWorker(options: WorkerOptions = {}): WorkerHandle {
           }
           if (!run) break;
           claimedAny = true;
-          const task = runClaimed(run).finally(() => {
-            active.delete(task);
+          const controller = new AbortController();
+          const entry: ActiveRun = {
+            runId: run.runId,
+            controller,
+            promise: Promise.resolve(),
+          };
+          entry.promise = runClaimed(run, controller).finally(() => {
+            active.delete(entry);
           });
-          active.add(task);
+          active.add(entry);
           if (options.once) break;
         }
 
         if (active.size === 0) {
           if (options.once) break;
+          if (stopping) break;
           await sleep(pollMs);
           continue;
         }
         if (options.once && claimedAny) {
-          await Promise.allSettled([...active]);
+          await Promise.allSettled([...active].map((e) => e.promise));
           break;
         }
-        await Promise.race([...active, sleep(pollMs)]);
+        await Promise.race([...[...active].map((e) => e.promise), sleep(pollMs)]);
       }
       if (active.size > 0) {
-        await Promise.allSettled([...active]);
+        // Wait for active runs to finalize their own bounded cleanup. If a run
+        // ignores cancellation past the escalation window we stop waiting so
+        // shutdown stays bounded and report the straggler.
+        const settled = await Promise.race([
+          Promise.allSettled([...active].map((e) => e.promise)).then(() => true),
+          sleep(escalationGraceMs).then(() => false),
+        ]);
+        if (!settled) {
+          log(`shutdown deadline reached with ${active.size} run(s) still finalizing`);
+          cancelActive();
+        }
       }
     } finally {
       clearInterval(heartbeat);
@@ -173,13 +232,37 @@ export function startWorker(options: WorkerOptions = {}): WorkerHandle {
       service.close();
     }
   })();
+  void done.then(() => {
+    doneSettled = true;
+  }).catch(() => {
+    doneSettled = true;
+  });
+
+  const stop = async (stopOptions: WorkerStopOptions = {}): Promise<void> => {
+    stopping = true;
+    const grace = stopOptions.immediate ? 0 : shutdownGraceMs;
+    if (stopOptions.immediate) cancelActive();
+    const escalation = setTimeout(() => {
+      cancelActive();
+    }, grace);
+    escalation.unref?.();
+    const hardDeadline = Date.now() + grace + escalationGraceMs + 1500;
+    try {
+      while (!doneSettled && Date.now() < hardDeadline) {
+        await Promise.race([done, sleep(Math.min(50, Math.max(1, hardDeadline - Date.now())))]);
+      }
+    } finally {
+      clearTimeout(escalation);
+    }
+    if (!doneSettled) {
+      log("worker stop returned after bounded deadline; active cleanup continues in-process");
+    }
+  };
 
   return {
     workerId,
     done,
-    stop: async () => {
-      stopping = true;
-      await done;
-    },
+    cancelActive,
+    stop,
   };
 }

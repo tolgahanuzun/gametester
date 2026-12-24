@@ -7,6 +7,7 @@ import type { Batch, Run, RunState, StopReason, Verdict } from "../contracts/run
 import { ConflictError, InvalidInputError } from "../contracts/errors.js";
 import { isRunSnapshot, type RunSnapshot } from "../contracts/snapshot.js";
 import { assertRunInvariant, assertTransition } from "./state-machine.js";
+import { CostLedger } from "./cost-ledger.js";
 
 export type ArtifactKind =
   | "thumbnail"
@@ -70,6 +71,7 @@ export interface RunPatch {
   state?: RunState;
   verdict?: Verdict | null;
   stopReason?: StopReason | null;
+  goalVerification?: Run["goalVerification"];
   leaseOwner?: string | null;
   leaseGeneration?: number;
   leaseExpiresAt?: string | null;
@@ -135,6 +137,9 @@ function rowToRun(row: Row): Run {
     stopReason: (row["stop_reason"] === null || row["stop_reason"] === undefined
       ? null
       : str(row["stop_reason"])) as StopReason | null,
+    goalVerification: (row["goal_verification"] === null || row["goal_verification"] === undefined
+      ? null
+      : str(row["goal_verification"])) as Run["goalVerification"],
     leaseOwner: strOrNull(row["lease_owner"]),
     leaseGeneration: num(row["lease_generation"]),
     lastCheckpointSeq: num(row["last_checkpoint_seq"]),
@@ -170,6 +175,7 @@ function rowToArtifact(row: Row): ArtifactRecord {
  */
 export class RunStore {
   readonly db: DatabaseSync;
+  readonly costLedger: CostLedger;
   readonly dbPath: string;
 
   constructor(dbPath: string) {
@@ -177,9 +183,11 @@ export class RunStore {
     if (dbPath !== ":memory:") fs.mkdirSync(path.dirname(dbPath), { recursive: true });
     this.db = new DatabaseSync(dbPath);
     this.db.exec("PRAGMA journal_mode = WAL;");
+    this.db.exec("PRAGMA synchronous = FULL;");
     this.db.exec("PRAGMA foreign_keys = ON;");
     this.db.exec("PRAGMA busy_timeout = 5000;");
     this.migrate();
+    this.costLedger = new CostLedger(this.db);
   }
 
   private migrate(): void {
@@ -202,6 +210,7 @@ export class RunStore {
         state TEXT NOT NULL,
         verdict TEXT,
         stop_reason TEXT,
+        goal_verification TEXT,
         lease_owner TEXT,
         lease_generation INTEGER NOT NULL DEFAULT 0,
         lease_expires_at TEXT,
@@ -276,6 +285,12 @@ export class RunStore {
       CREATE INDEX IF NOT EXISTS idx_test_plans_project ON test_plans(project_id);
       CREATE INDEX IF NOT EXISTS idx_coverage_project_build ON coverage_records(project_id, build_digest);
     `);
+    // Backward-compatible additive migration for databases created before
+    // goalVerification was separated from stopReason/verdict.
+    const columns = this.db.prepare("PRAGMA table_info(runs)").all() as Array<{ name?: unknown }>;
+    if (!columns.some((c) => c.name === "goal_verification")) {
+      this.db.exec("ALTER TABLE runs ADD COLUMN goal_verification TEXT");
+    }
   }
 
   saveTestPlan(input: {
@@ -517,6 +532,7 @@ export class RunStore {
            VALUES (?, ?, ?)`,
         )
         .run(runId, input.snapshotJson, input.createdAt);
+      this.costLedger.initialize(runId, input.snapshotJson);
     }
     return this.getRun(runId)!;
   }
@@ -671,7 +687,13 @@ export class RunStore {
       if (nextState !== current.state) assertTransition(current.state, nextState);
       const nextVerdict = patch.verdict !== undefined ? patch.verdict : current.verdict;
       const nextStopReason = patch.stopReason !== undefined ? patch.stopReason : current.stopReason;
-      assertRunInvariant({ state: nextState, verdict: nextVerdict, stopReason: nextStopReason });
+      const nextGoalVerification = patch.goalVerification !== undefined ? patch.goalVerification : current.goalVerification;
+      assertRunInvariant({
+        state: nextState,
+        verdict: nextVerdict,
+        stopReason: nextStopReason,
+        goalVerification: nextGoalVerification ?? null,
+      });
 
       const sets: string[] = [];
       const params: Array<string | number | null> = [];
@@ -682,6 +704,7 @@ export class RunStore {
       if (patch.state !== undefined) set("state", patch.state);
       if (patch.verdict !== undefined) set("verdict", patch.verdict);
       if (patch.stopReason !== undefined) set("stop_reason", patch.stopReason);
+      if (patch.goalVerification !== undefined) set("goal_verification", patch.goalVerification);
       if (patch.leaseOwner !== undefined) set("lease_owner", patch.leaseOwner);
       if (patch.leaseGeneration !== undefined) set("lease_generation", patch.leaseGeneration);
       if (patch.leaseExpiresAt !== undefined) set("lease_expires_at", patch.leaseExpiresAt);
@@ -717,7 +740,8 @@ export class RunStore {
       // Queued runs with pending cancel become cancelled immediately.
       this.db
         .prepare(
-          `UPDATE runs SET state='cancelled', verdict='partial', stop_reason='user_cancel',
+          `           UPDATE runs SET state='cancelled', verdict='partial', stop_reason='user_cancel',
+                           goal_verification='not_verified',
                            finished_at=?, lease_owner=NULL, lease_expires_at=NULL
            WHERE state='queued' AND cancel_requested=1`,
         )
@@ -792,8 +816,8 @@ export class RunStore {
         this.db
           .prepare(
             `UPDATE runs
-             SET state='interrupted', verdict=?, stop_reason='worker_lost', finished_at=?,
-                 error_message='worker_lost: lease expired', lease_owner=NULL, lease_expires_at=NULL,
+             SET state='interrupted', verdict=?, stop_reason='worker_lost', goal_verification='not_verified',
+                 finished_at=?, error_message='worker_lost: lease expired', lease_owner=NULL, lease_expires_at=NULL,
                  lease_generation = lease_generation + 1
              WHERE run_id=? AND state IN ('preparing','running','collecting')`,
           )
@@ -817,7 +841,8 @@ export class RunStore {
         this.db
           .prepare(
             `UPDATE runs SET cancel_requested=1, state='cancelled', verdict='partial',
-                             stop_reason='user_cancel', finished_at=?, lease_owner=NULL, lease_expires_at=NULL
+                             stop_reason='user_cancel', goal_verification='not_verified',
+                             finished_at=?, lease_owner=NULL, lease_expires_at=NULL
              WHERE run_id=?`,
           )
           .run(nowIso, runId);

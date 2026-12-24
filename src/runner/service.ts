@@ -9,6 +9,7 @@ import {
   BUILTIN_PROFILES,
   IdSchema,
   RouteSchema,
+  RouteStepSchema,
   formatManifestForRegistry,
   validateManifestFiles,
   validateManifestObject,
@@ -16,9 +17,11 @@ import {
   type ParsedManifest,
   type Preset,
   type Profile,
+  type RouteStartState,
   type RouteStep,
+  type RouteSessionClock,
 } from "../contracts/manifest.js";
-import type { RunSnapshot } from "../contracts/snapshot.js";
+import type { FrozenModelConfig, RunSnapshot } from "../contracts/snapshot.js";
 import {
   ConflictError,
   ForbiddenError,
@@ -31,6 +34,7 @@ import type { Run } from "../contracts/run.js";
 import { isTerminalState } from "../contracts/run.js";
 import { packageRun } from "../evidence/packager.js";
 import { readTimelineEvents, readTimelineEventsLenient } from "../evidence/recorder.js";
+import { hammingDistance } from "../evidence/screenshots.js";
 import type { TimelineEvent } from "../contracts/timeline.js";
 import { sha256Buffer, writeFileAtomic, writeRunExports, TOOL_VERSION } from "../report/exporter.js";
 import type { ReportMetrics } from "../report/markdown.js";
@@ -41,6 +45,8 @@ import {
   assertValidRunId,
   safeRealPath,
 } from "../security/paths.js";
+import { freezeModelConfig, frozenConfigFromSnapshot } from "../security/frozen-model-config.js";
+import { evaluateAnalysisCache, readAnalysisCache } from "../security/analysis-cache.js";
 import { redactUrl } from "../security/redaction.js";
 import { computeBuildManifest } from "../target/static-server.js";
 import { RunStore, RunNotFoundError, type ArtifactRecord } from "./store.js";
@@ -326,6 +332,7 @@ export class PlaytestService {
     }
     fs.rmSync(regPath, { force: true });
     fs.rmSync(this.analysisPath(projectId), { force: true });
+    fs.rmSync(path.join(this.projectsDir, `${IdSchema.parse(projectId)}.analysis-cache.json`), { force: true });
     fs.rmSync(this.buildsRegistryPath(projectId), { force: true });
     const generatedManifest = path.join(this.dataDir, "manifests", `${projectId}.yaml`);
     if (fs.existsSync(generatedManifest)) {
@@ -415,7 +422,15 @@ export class PlaytestService {
     return { run: result.runs[0]!, batchId: result.batchId, created: result.created };
   }
 
-  startRunBatch(input: StartRunInput, opts: { requireLiveWorker?: boolean } = {}): StartRunBatchResult {
+  startRunBatch(
+    input: StartRunInput,
+    opts: {
+      requireLiveWorker?: boolean;
+      /** Internal provenance-preserving options for reruns of an existing frozen lineage. */
+      frozenModelConfig?: FrozenModelConfig;
+      frozenAnalysisCacheKey?: string | null;
+    } = {},
+  ): StartRunBatchResult {
     if (opts.requireLiveWorker && !this.store.hasLiveWorker()) {
       throw new WorkerUnavailableError();
     }
@@ -464,6 +479,9 @@ export class PlaytestService {
     // immutable snapshot represents exactly what the worker will execute.
     let routeSteps: RouteStep[] | null = null;
     let routeHash: string | null = null;
+    let routeStartState: RouteStartState | null = null;
+    let routeSessionBoundaries: number[] | null = null;
+    let routeSessionClocks: RouteSessionClock[] | null = null;
     if (scenario.mode !== "explore") {
       if (scenario.steps && scenario.steps.length > 0) {
         routeSteps = scenario.steps;
@@ -493,6 +511,9 @@ export class PlaytestService {
           );
         }
         routeSteps = routeParsed.data.steps;
+        routeStartState = routeParsed.data.startState ?? null;
+        routeSessionBoundaries = routeParsed.data.sessionBoundaries ?? null;
+        routeSessionClocks = routeParsed.data.sessionClocks ?? null;
         routeHash = sha256Buffer(routeBytes);
       } else {
         routeSteps = [];
@@ -512,6 +533,30 @@ export class PlaytestService {
     const builds = this.listBuilds(manifest.projectId);
     const latestBuild = builds.length > 0 ? builds[builds.length - 1] : undefined;
     const createdAt = new Date().toISOString();
+    // Freeze the effective model/provider/pricing/consent selection once, at
+    // enqueue time. Later Agent Studio edits must not change queued runs.
+    let modelConfig = opts.frozenModelConfig
+      ? structuredClone(opts.frozenModelConfig)
+      : freezeModelConfig(manifest, this.dataDir);
+    if (input.resumeFromRunId) {
+      // Resume stays on the previous run's frozen model/provider/consent
+      // lineage instead of re-resolving mutable Studio settings.
+      const previousSnapshot = this.store.getRunSnapshot(input.resumeFromRunId);
+      if (previousSnapshot?.modelConfig) modelConfig = previousSnapshot.modelConfig;
+    }
+    const analysisCache = readAnalysisCache(this.dataDir, manifest.projectId);
+    let analysisCacheKey = opts.frozenAnalysisCacheKey !== undefined
+      ? opts.frozenAnalysisCacheKey
+      : analysisCache.entry &&
+          evaluateAnalysisCache(analysisCache.entry, analysisCache.entry.key, Date.now(), analysisCache.corrupt) === "hit"
+        ? analysisCache.entry.key
+        : null;
+    if (input.resumeFromRunId) {
+      const previousSnapshot = this.store.getRunSnapshot(input.resumeFromRunId);
+      if (previousSnapshot?.analysisCacheKey !== undefined) {
+        analysisCacheKey = previousSnapshot.analysisCacheKey ?? null;
+      }
+    }
     const perProfile = profiles.map((profile) => {
       const snapshot: RunSnapshot = {
         version: 1,
@@ -523,11 +568,16 @@ export class PlaytestService {
         profile,
         preset,
         routeSteps,
+        routeStartState,
+        routeSessionBoundaries,
+        routeSessionClocks,
         routeHash,
         permissions: { allowReload: scenario.allowReload },
         buildDigest,
         ...(latestBuild ? { buildVersion: latestBuild.version, buildLabel: latestBuild.label } : {}),
         ...(input.resumeFromRunId ? { resumeFromRunId: input.resumeFromRunId } : {}),
+        modelConfig,
+        analysisCacheKey,
         createdAt,
       };
       const payload = {
@@ -547,9 +597,14 @@ export class PlaytestService {
         manifestPath,
         manifestHash,
         routeHash,
+        routeStartState,
+        routeSessionBoundaries,
+        routeSessionClocks,
         profile,
         preset,
         permissions: { allowReload: scenario.allowReload },
+        modelConfig,
+        analysisCacheKey,
       };
       return { profileId: profile.id, snapshot, payload };
     });
@@ -801,9 +856,21 @@ export class PlaytestService {
         maxWallMs: preset.maxWallMs,
         maxActions: preset.maxActions,
         maxModelCalls: preset.maxModelCalls,
+        maxModelAttempts: preset.maxModelAttempts ?? null,
+        maxCostUsd: preset.maxCostUsd ?? null,
         maxArtifactBytes: preset.maxArtifactBytes,
         maxIdleMs: preset.maxIdleMs,
       },
+      transitionVerification: null,
+      modelConfig: snapshot?.modelConfig
+        ? {
+            provider: snapshot.modelConfig.provider,
+            model: snapshot.modelConfig.model || null,
+            source: snapshot.modelConfig.source,
+            language: snapshot.modelConfig.language,
+            externalTransferConsent: snapshot.modelConfig.externalTransferConsent,
+          }
+        : null,
     };
     const exports = writeRunExports({
       run,
@@ -932,11 +999,12 @@ export class PlaytestService {
   }
 
   exportRunAsRoute(runId: string): {
-    route: { version: 1; steps: RouteStep[] };
+    route: { version: 1; startState?: { profileId?: string; viewportCss?: { width: number; height: number }; visualHash?: string | null }; sessionBoundaries?: number[]; sessionClocks?: RouteSessionClock[]; steps: RouteStep[] };
     sourceRunId: string;
     skippedActionIds: string[];
   } {
     this.getRun(runId);
+    const snapshot = this.store.getRunSnapshot(runId);
     const dir = this.runDir(runId);
     const rawPath = path.join(dir, "timeline.jsonl");
     const gzPath = path.join(dir, "timeline.jsonl.gz");
@@ -947,74 +1015,205 @@ export class PlaytestService {
     const content = timelinePath.endsWith(".gz")
       ? zlib.gunzipSync(fs.readFileSync(timelinePath)).toString("utf-8")
       : fs.readFileSync(timelinePath, "utf-8");
-    const intents = new Map<string, { input: unknown; description?: string }>();
-    const intentOrder: string[] = [];
-    const results = new Map<
-      string,
-      { dispatched: boolean; error?: string | null; postcondition?: { ok: boolean; detail: string } | null }
-    >();
+    interface IntentRecord {
+      actionId: string;
+      input: unknown;
+      description?: string;
+      runId: string;
+      segmentStart: boolean;
+      intentTMs: number | null;
+      timingBaseTMs: number | null;
+      timingBaseUtcMs: number | null;
+      resultTMs: number | null;
+      result: {
+        dispatched: boolean;
+        error: string | null;
+        postcondition: { ok: boolean; detail: string } | null;
+        observationBefore: string | null;
+        observationAfter: string | null;
+      } | null;
+    }
+    const observations = new Map<string, { visualHash: string | null; duplicate: boolean }>();
+    const pending = new Map<string, IntentRecord[]>();
+    const intentsInOrder: IntentRecord[] = [];
+    let startViewport: { width: number; height: number } | undefined;
+    let startVisualHash: string | null | undefined;
+    let sawObservation = false;
+    let pendingSegmentStart = false;
+    let segmentFirstObsTMs: number | null = null;
+    let segmentFirstObsUtcMs: number | null = null;
     for (const line of content.split(/\r?\n/)) {
       const trimmed = line.trim();
       if (!trimmed) continue;
+      let ev: Record<string, unknown>;
       try {
-        const ev = JSON.parse(trimmed) as {
-          type?: string;
-          actionId?: unknown;
-          input?: unknown;
-          description?: unknown;
-          dispatched?: unknown;
-          error?: unknown;
-          postcondition?: unknown;
-        };
-        if (ev.type === "action.intent" && typeof ev.actionId === "string") {
-          if (!intents.has(ev.actionId)) intentOrder.push(ev.actionId);
-          intents.set(ev.actionId, {
-            input: ev.input,
-            ...(typeof ev.description === "string" && ev.description ? { description: ev.description } : {}),
-          });
-        } else if (ev.type === "action.result" && typeof ev.actionId === "string") {
-          results.set(ev.actionId, {
-            dispatched: ev.dispatched === true,
-            error: typeof ev.error === "string" ? ev.error : null,
-            postcondition:
-              ev.postcondition && typeof ev.postcondition === "object"
-                ? (ev.postcondition as { ok: boolean; detail: string })
-                : null,
-          });
-        }
+        ev = JSON.parse(trimmed) as Record<string, unknown>;
       } catch {
-        /* skip malformed line */
+        continue;
+      }
+      const sourceRun = typeof ev["runId"] === "string" ? ev["runId"] : "";
+      const type = typeof ev["type"] === "string" ? ev["type"] : "";
+      if (type === "run.started") {
+        // Each run segment starts a fresh page; timing offsets are relative to
+        // that segment's first observation.
+        segmentFirstObsTMs = null;
+        segmentFirstObsUtcMs = null;
+        if (intentsInOrder.length > 0) {
+          // A resumed run started a fresh page session; replay must reload here.
+          pendingSegmentStart = true;
+        }
+      }
+      if (type === "observation.captured" && typeof ev["observationId"] === "string") {
+        if (segmentFirstObsTMs === null && typeof ev["tMs"] === "number" && Number.isFinite(ev["tMs"])) {
+          segmentFirstObsTMs = ev["tMs"];
+          const utc = typeof ev["utc"] === "string" ? Date.parse(ev["utc"]) : NaN;
+          segmentFirstObsUtcMs = Number.isSafeInteger(utc) && utc >= 0 ? utc : null;
+        }
+        const hash = typeof ev["visualHash"] === "string" ? ev["visualHash"] : null;
+        const duplicate = ev["duplicateOfPrevious"] === true;
+        observations.set(`${sourceRun}:${ev["observationId"]}`, { visualHash: hash, duplicate });
+        if (!sawObservation) {
+          sawObservation = true;
+          startVisualHash = hash;
+          const vp = ev["viewportCss"];
+          if (vp && typeof vp === "object") {
+            const rec = vp as { width?: unknown; height?: unknown };
+            if (typeof rec.width === "number" && typeof rec.height === "number") {
+              startViewport = { width: rec.width, height: rec.height };
+            }
+          }
+        }
+      } else if (type === "action.intent" && typeof ev["actionId"] === "string") {
+        const rec: IntentRecord = {
+          actionId: ev["actionId"],
+          input: ev["input"],
+          ...(typeof ev["description"] === "string" && ev["description"] ? { description: ev["description"] } : {}),
+          runId: sourceRun,
+          segmentStart: pendingSegmentStart,
+          intentTMs: typeof ev["tMs"] === "number" && Number.isFinite(ev["tMs"]) ? ev["tMs"] : null,
+          timingBaseTMs: segmentFirstObsTMs,
+          timingBaseUtcMs: segmentFirstObsUtcMs,
+          resultTMs: null,
+          result: null,
+        };
+        pendingSegmentStart = false;
+        intentsInOrder.push(rec);
+        const key = `${sourceRun}:${ev["actionId"]}`;
+        const queue = pending.get(key) ?? [];
+        queue.push(rec);
+        pending.set(key, queue);
+      } else if (type === "action.result" && typeof ev["actionId"] === "string") {
+        const key = `${sourceRun}:${ev["actionId"]}`;
+        const queue = pending.get(key);
+        const rec = queue && queue.length > 0
+          ? queue.shift()!
+          : intentsInOrder.find((candidate) =>
+              candidate.actionId === ev["actionId"] && candidate.result === null && candidate.runId === sourceRun);
+        if (!rec) continue;
+        const post = ev["postcondition"] && typeof ev["postcondition"] === "object"
+          ? (ev["postcondition"] as { ok?: unknown; detail?: unknown })
+          : null;
+        rec.result = {
+          dispatched: ev["dispatched"] === true,
+          error: typeof ev["error"] === "string" ? ev["error"] : null,
+          postcondition: post && typeof post.ok === "boolean"
+            ? { ok: post.ok, detail: typeof post.detail === "string" ? post.detail : "" }
+            : null,
+          observationBefore: typeof ev["observationBefore"] === "string" ? ev["observationBefore"] : null,
+          observationAfter: typeof ev["observationAfter"] === "string" ? ev["observationAfter"] : null,
+        };
+        rec.resultTMs = typeof ev["tMs"] === "number" && Number.isFinite(ev["tMs"]) ? ev["tMs"] : null;
       }
     }
     const steps: RouteStep[] = [];
     const skippedActionIds: string[] = [];
-    for (const actionId of intentOrder) {
-      const intent = intents.get(actionId)!;
-      const result = results.get(actionId);
+    const sessionBoundaries: number[] = [];
+    const sessionClocks: RouteSessionClock[] = [];
+    let clocksComplete = true;
+    let pendingBoundary = false;
+    for (const intent of intentsInOrder) {
+      if (intent.segmentStart && steps.length > 0) pendingBoundary = true;
+      const result = intent.result;
       if (
         !result ||
         !result.dispatched ||
         Boolean(result.error) ||
-        (result.postcondition !== null && result.postcondition !== undefined && !result.postcondition.ok)
+        (result.postcondition !== null && !result.postcondition.ok)
       ) {
-        skippedActionIds.push(actionId);
+        skippedActionIds.push(intent.actionId);
         continue;
       }
+      let expectedVisualChange: boolean | undefined;
+      if (result.observationBefore && result.observationAfter) {
+        const before = observations.get(`${intent.runId}:${result.observationBefore}`);
+        const after = observations.get(`${intent.runId}:${result.observationAfter}`);
+        if (before?.visualHash && after?.visualHash) {
+          expectedVisualChange = hammingDistance(before.visualHash, after.visualHash) > 3;
+        } else if (after) {
+          expectedVisualChange = !after.duplicate;
+        }
+      }
+      const recordedTiming =
+        intent.intentTMs !== null &&
+        intent.timingBaseTMs !== null &&
+        intent.resultTMs !== null
+          ? {
+              startMs: Math.max(0, Math.round(intent.intentTMs - intent.timingBaseTMs)),
+              endMs: Math.max(0, Math.round(intent.resultTMs - intent.timingBaseTMs)),
+            }
+          : undefined;
       const candidate = {
         action: intent.input,
         ...(intent.description ? { description: intent.description } : {}),
+        ...(expectedVisualChange !== undefined ? { expectedVisualChange } : {}),
+        ...(recordedTiming && recordedTiming.endMs >= recordedTiming.startMs ? { timing: recordedTiming } : {}),
       };
-      const parsed = RouteSchema.shape.steps.element.safeParse(candidate);
+      const parsed = RouteStepSchema.safeParse(candidate);
       if (parsed.success) {
+        if (steps.length === 0 || pendingBoundary) {
+          if (intent.timingBaseUtcMs === null) clocksComplete = false;
+          else sessionClocks.push({ stepIndex: steps.length, timeMs: intent.timingBaseUtcMs });
+        }
+        if (pendingBoundary) {
+          sessionBoundaries.push(steps.length);
+          pendingBoundary = false;
+        }
         steps.push(parsed.data);
       } else {
-        skippedActionIds.push(actionId);
+        skippedActionIds.push(intent.actionId);
       }
     }
+    // The last UI transition of a run segment is reset by the next run's page
+    // load; the boundary reload is the authoritative transition, so do not
+    // fail replay on a timing-dependent modal/transition just before it.
+    for (const boundary of sessionBoundaries) {
+      const prior = steps[boundary - 1];
+      if (prior) delete (prior as { expectedVisualChange?: boolean }).expectedVisualChange;
+    }
+    // The initial segment replays with normal wall-clock input timing; resumed
+    // segments preserve recorded wall-clock offsets via the virtual clock so
+    // level timers match without waiting the original hour.
+    const firstBoundary = sessionBoundaries[0];
+    if (firstBoundary !== undefined) {
+      for (let i = 0; i < firstBoundary; i++) {
+        delete (steps[i] as { timing?: unknown }).timing;
+      }
+    }
+
     if (steps.length === 0) {
       throw new InvalidInputError(`Run ${runId} has no valid completed actions to export as a route`);
     }
-    const route = RouteSchema.parse({ version: 1, steps });
+    const startState: { profileId?: string; viewportCss?: { width: number; height: number }; visualHash?: string | null } = {};
+    if (snapshot?.profile.id) startState.profileId = snapshot.profile.id;
+    if (startViewport) startState.viewportCss = startViewport;
+    if (startVisualHash !== undefined) startState.visualHash = startVisualHash;
+    const route = RouteSchema.parse({
+      version: 1,
+      ...(Object.keys(startState).length > 0 ? { startState } : {}),
+      ...(sessionBoundaries.length > 0 ? { sessionBoundaries } : {}),
+      ...(clocksComplete && sessionClocks.length > 0 ? { sessionClocks } : {}),
+      steps,
+    });
     return { route, sourceRunId: runId, skippedActionIds };
   }
 
@@ -1089,12 +1288,26 @@ export class PlaytestService {
       };
     }
     const first = toRerun[0]!;
-    const result = this.startRunBatch({
-      projectId: first.projectId,
-      scenarioId: first.scenarioId,
-      presetId: first.presetId,
-      profileIds: [...new Set(toRerun.map((r) => r.profileId))],
-    });
+    // Failed-only rerun is a new execution, but it must not re-resolve the
+    // now-mutable Studio config or credentials: preserve the failed batch's
+    // frozen model/credential-identity lineage (resume/rerun safety parity).
+    const firstSnapshot = this.store.getRunSnapshot(first.runId);
+    const result = this.startRunBatch(
+      {
+        projectId: first.projectId,
+        scenarioId: first.scenarioId,
+        presetId: first.presetId,
+        profileIds: [...new Set(toRerun.map((r) => r.profileId))],
+      },
+      firstSnapshot
+        ? {
+            // Legacy snapshots without modelConfig stay on their safe
+            // manifest/fake derivation instead of resolving mutable Studio.
+            frozenModelConfig: frozenConfigFromSnapshot(firstSnapshot.manifest, firstSnapshot.modelConfig),
+            frozenAnalysisCacheKey: firstSnapshot.analysisCacheKey ?? null,
+          }
+        : {},
+    );
     return {
       sourceBatchId: batchId,
       newBatchId: result.batchId,

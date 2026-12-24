@@ -35,6 +35,8 @@ const RunStoppedEvent = z.object({
   state: z.string(),
   verdict: z.string().nullable(),
   stopReason: z.string().nullable(),
+  goalVerification: z.string().nullable().optional(),
+  transitionDetail: z.string().optional(),
   detail: z.string().optional(),
 });
 
@@ -47,6 +49,22 @@ const ObservationCapturedEvent = z.object({
   imagePixels: z.object({ width: z.number(), height: z.number() }),
   visualHash: z.string().nullable().optional(),
   duplicateOfPrevious: z.boolean().optional(),
+  /** Optional timing instrumentation for benchmark/reporting. */
+  captureMs: z.number().nonnegative().optional(),
+  encodeMs: z.number().nonnegative().optional(),
+  frameBytes: z.number().int().nonnegative().optional(),
+});
+
+const ModelDecisionEvent = z.object({
+  ...Base,
+  type: z.literal("model.decision"),
+  durationMs: z.number().nonnegative(),
+  modelCalls: z.number().int().nonnegative(),
+  attempts: z.number().int().nonnegative(),
+  promptTokens: z.number().int().nonnegative().optional(),
+  completionTokens: z.number().int().nonnegative().optional(),
+  inputBytes: z.number().int().nonnegative().optional(),
+  costKind: z.string().optional(),
 });
 
 const ActionIntentEvent = z.object({
@@ -146,6 +164,7 @@ export const TimelineEventSchema = z.discriminatedUnion("type", [
   NetworkFailedEvent,
   NetworkBlockedEvent,
   PerfSampleEvent,
+  ModelDecisionEvent,
 ]);
 export type TimelineEvent = z.infer<typeof TimelineEventSchema>;
 type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never;

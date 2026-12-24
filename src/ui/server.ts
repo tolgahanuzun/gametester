@@ -3,7 +3,7 @@ import { resolveTarget } from "../target/resolver.js";
 import { computeBuildManifest } from "../target/static-server.js";
 import { languageInstruction } from "../policies/providers/openai-compat.js";
 import { spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import net from "node:net";
@@ -29,9 +29,19 @@ import { InvalidTransitionError } from "../runner/state-machine.js";
 import { PlaytestService } from "../runner/service.js";
 import { RunNotFoundError } from "../runner/store.js";
 import { TOOL_VERSION, writeFileAtomic } from "../report/exporter.js";
+import { TimelineTail } from "../evidence/recorder.js";
 import { piStream } from "./pi-stream.js";
 import { loadQaTemplates } from "./qa-templates.js";
 import { PathSecurityError, safeFilename } from "../security/paths.js";
+import {
+  URL_ANALYSIS_TTL_MS,
+  computeAnalysisCacheKey,
+  evaluateAnalysisCache,
+  readAnalysisCache,
+  writeAnalysisCache,
+  type AnalysisCacheIdentityInput,
+  type AnalysisCacheState,
+} from "../security/analysis-cache.js";
 import { UI_CSS, UI_HTML, UI_JS } from "./assets.js";
 
 export interface UiServerOptions {
@@ -450,7 +460,13 @@ function parseAnalysisJson(textContent: string) {
   return GameAnalysis.parse(parsed);
 }
 
-async function analyzeGame(service: PlaytestService, projectId: string, disconnected: AbortSignal, log: (message: string) => void) {
+async function analyzeGame(
+  service: PlaytestService,
+  projectId: string,
+  disconnected: AbortSignal,
+  log: (message: string) => void,
+  options: { forceRefresh?: boolean } = {},
+) {
   log("Loading project...");
   const config = resolveEffectiveAgentConfig(
     readAgentConfig(path.join(service.dataDir, "agent-config.json")),
@@ -467,10 +483,102 @@ async function analyzeGame(service: PlaytestService, projectId: string, disconne
   const { parsed: loadedProject, baseDir } = service.loadProject(projectId);
   const firstTarget = loadedProject.manifest.targets[0]!;
   const gameDir = firstTarget.type === "static-dir" ? path.resolve(baseDir, firstTarget.dir) : service.dataDir;
+  const targetIdentity = firstTarget.type === "static-dir"
+    ? `static-dir:${gameDir}`
+    : `${firstTarget.type}:${firstTarget.url}`;
+  const cacheInput = (contentDigest: string | null): AnalysisCacheIdentityInput => ({
+    projectId,
+    targetType: firstTarget.type,
+    targetIdentity,
+    contentDigest,
+    analyzer: config.analysisEngine,
+    provider: config.provider,
+    model: config.model,
+    baseUrl: config.baseUrl,
+    language: config.language,
+    contextSize: config.contextSize ?? null,
+    inputPrice: config.inputPrice ?? null,
+    outputPrice: config.outputPrice ?? null,
+    cacheReadPrice: config.cacheReadPrice ?? null,
+    timeoutMs: config.timeoutMs ?? 90000,
+    maxRetries: config.maxRetries ?? 2,
+    externalTransferConsent: config.allowExternalModel,
+  });
+  const lookupCache = (contentDigest: string | null) => {
+    const computed = computeAnalysisCacheKey(cacheInput(contentDigest));
+    const cache = readAnalysisCache(service.dataDir, projectId);
+    return {
+      ...computed,
+      entry: cache.entry,
+      state: evaluateAnalysisCache(cache.entry, computed.key, Date.now(), cache.corrupt) as AnalysisCacheState,
+    };
+  };
+  const finishWithCache = (
+    clean: {
+      engine: "api" | "pi" | "omp";
+      ok: true;
+      language: "tr" | "en";
+      screenshotDataUrl: string;
+      analysis: unknown;
+    },
+    contentDigest: string | null,
+    state: AnalysisCacheState,
+  ) => {
+    const computed = computeAnalysisCacheKey(cacheInput(contentDigest));
+    const savedAt = new Date();
+    const expiresAt = firstTarget.type === "static-dir"
+      ? null
+      : new Date(savedAt.getTime() + URL_ANALYSIS_TTL_MS).toISOString();
+    writeAnalysisCache(service.dataDir, projectId, {
+      version: 1,
+      key: computed.key,
+      identity: computed.identity,
+      savedAt: savedAt.toISOString(),
+      expiresAt,
+      result: clean,
+    });
+    return {
+      ...clean,
+      cached: false,
+      cacheState: (state === "hit" ? "miss" : state) as AnalysisCacheState,
+    };
+  };
+  let staticBuildDigest: string | null = null;
+  if (firstTarget.type === "static-dir") {
+    try {
+      staticBuildDigest = computeBuildManifest(gameDir).digest;
+    } catch {
+      staticBuildDigest = null;
+    }
+    const staticCache = lookupCache(staticBuildDigest);
+    if (!options.forceRefresh && staticCache.state === "hit" && staticCache.entry) {
+      log(`Analysis cache hit (${staticCache.entry.identity.analyzer}/${staticCache.entry.identity.model || "default"}, build ${String(staticBuildDigest).slice(0, 12)}).`);
+      return { ...staticCache.entry.result, cached: true, cacheState: "hit" as AnalysisCacheState };
+    }
+  }
   log("Launching Chromium & waiting for game to load...");
   const { info, screenshotDataUrl } = await captureGame(service, projectId);
   disconnected.throwIfAborted();
   log("Captured screenshot & code context");
+  let contentDigest: string | null = staticBuildDigest;
+  let cacheState: AnalysisCacheState = firstTarget.type === "static-dir"
+    ? lookupCache(staticBuildDigest).state
+    : "miss";
+  if (firstTarget.type !== "static-dir") {
+    // Mutable URL targets use a content snapshot identity plus TTL — the URL
+    // alone is never treated as an immutable build identity.
+    contentDigest = createHash("sha256")
+      .update(screenshotDataUrl)
+      .update(JSON.stringify(info))
+      .digest("hex");
+    const urlCache = lookupCache(contentDigest);
+    cacheState = urlCache.state;
+    if (!options.forceRefresh && urlCache.state === "hit" && urlCache.entry) {
+      log("Analysis cache hit (unchanged URL content snapshot).");
+      return { ...urlCache.entry.result, cached: true, cacheState: "hit" as AnalysisCacheState };
+    }
+  }
+  const finalCacheState: AnalysisCacheState = options.forceRefresh ? "refresh" : cacheState;
   const prompt = config.language === "tr"
     ? [
         "TÜM yanıtı ve TÜM JSON değerlerini (summary, genre, controls, title, description, goal, focus) %100 TÜRKÇE yaz. Asla İngilizce cümle kullanma.",
@@ -543,7 +651,7 @@ async function analyzeGame(service: PlaytestService, projectId: string, disconne
         log,
       });
       const analysis = parseAnalysisJson(stdout);
-      return { engine: "omp", ok: true, language: config.language, screenshotDataUrl, analysis };
+      return finishWithCache({ engine: "omp", ok: true, language: config.language, screenshotDataUrl, analysis }, contentDigest, finalCacheState);
     } catch (err) {
       if (err instanceof UiHttpError) throw err;
       const detail = err instanceof Error ? err.message : String(err);
@@ -560,7 +668,7 @@ async function analyzeGame(service: PlaytestService, projectId: string, disconne
     try {
       const stdout = await runPiAnalysis(gameDir, screenshotDataUrl, prompt, info as Record<string, unknown>, service.dataDir, config, disconnected, log);
       const analysis = parseAnalysisJson(stdout);
-      return { engine: "pi", ok: true, language: config.language, screenshotDataUrl, analysis };
+      return finishWithCache({ engine: "pi", ok: true, language: config.language, screenshotDataUrl, analysis }, contentDigest, finalCacheState);
     } catch (err) {
       if (err instanceof UiHttpError) throw err;
       const detail = err instanceof Error ? err.message : String(err);
@@ -614,7 +722,7 @@ async function analyzeGame(service: PlaytestService, projectId: string, disconne
       if (firstErr instanceof UiHttpError || signal.aborted) throw firstErr;
       analysis = await callModel();
     }
-    return { engine: "api", ok: true, language: config.language, screenshotDataUrl, analysis };
+    return finishWithCache({ engine: "api", ok: true, language: config.language, screenshotDataUrl, analysis }, contentDigest, finalCacheState);
   } catch (err) {
     if (err instanceof UiHttpError) throw err;
     if (signal.aborted) throw new UiHttpError(504, "model_timeout", "The vision model timed out.");
@@ -846,13 +954,21 @@ function isAllowedLanHostHeader(hostHeader: string, effectivePort: number): bool
 }
 
 /**
+ * Resolve the bind address for the UI server. Loopback is the default; LAN is
+ * only selected by an explicit allowLan flag (or an explicit host with it).
+ */
+export function resolveUiBind(options: Pick<UiServerOptions, "host" | "allowLan"> = {}): { host: string; allowLan: boolean } {
+  const allowLan = options.allowLan === true;
+  return { host: options.host ?? (allowLan ? "0.0.0.0" : "127.0.0.1"), allowLan };
+}
+
+/**
  * Local HTTP UI server. Binds to 127.0.0.1 by default (or LAN when allowLan is
  * enabled), validates Host and Origin headers, limits JSON body size and serves
  * only registered artifacts through safe realpath containment.
  */
 export async function startUiServer(options: UiServerOptions = {}): Promise<UiServerHandle> {
-  const allowLan = options.allowLan === true;
-  const host = options.host ?? (allowLan ? "0.0.0.0" : "127.0.0.1");
+  const { host, allowLan } = resolveUiBind(options);
   if (!allowLan && host !== "127.0.0.1") {
     throw new InvalidInputError(`UI server binds to 127.0.0.1 only (refusing ${host})`);
   }
@@ -880,15 +996,26 @@ export async function startUiServer(options: UiServerOptions = {}): Promise<UiSe
   };
   const analysisJobs = new Map<string, AnalysisJob>();
 
-  async function runAnalysis(projectId: string, signal: AbortSignal, log: (message: string) => void) {
-    const result = await analyzeGame(service, projectId, signal, log);
-    writeFileAtomic(service.analysisPath(projectId), JSON.stringify({
-      savedAt: new Date().toISOString(), ...result,
-    }));
+  async function runAnalysis(
+    projectId: string,
+    signal: AbortSignal,
+    log: (message: string) => void,
+    options: { forceRefresh?: boolean } = {},
+  ) {
+    const result = await analyzeGame(service, projectId, signal, log, options);
+    if (!("cached" in result && result.cached === true)) {
+      writeFileAtomic(service.analysisPath(projectId), JSON.stringify({
+        savedAt: new Date().toISOString(), ...result,
+      }));
+    }
     return result;
   }
 
-  async function runBackgroundAnalysis(projectId: string, job: AnalysisJob) {
+  async function runBackgroundAnalysis(
+    projectId: string,
+    job: AnalysisJob,
+    options: { forceRefresh?: boolean } = {},
+  ) {
     const publish = (event: string, data: unknown) => {
       for (const listener of job.listeners) listener(event, data);
     };
@@ -897,7 +1024,7 @@ export async function startUiServer(options: UiServerOptions = {}): Promise<UiSe
         const line = { time: new Date().toISOString(), message };
         job.logs.push(line);
         publish("log", line);
-      });
+      }, options);
       publish("result", result);
     } catch (err) {
       publish("error", { message: statusForError(err).message });
@@ -1122,18 +1249,89 @@ export async function startUiServer(options: UiServerOptions = {}): Promise<UiSe
         const saved = fs.existsSync(file)
           ? { found: true, ...JSON.parse(fs.readFileSync(file, "utf8")) }
           : { found: false };
-        sendJson(res, 200, job ? { ...saved, running: true, startedAt: job.startedAt, logs: job.logs } : saved);
+        let withMeta = saved;
+        if (url.searchParams.get("meta") === "1" && saved.found) {
+          try {
+            const config = resolveEffectiveAgentConfig(
+              readAgentConfig(path.join(service.dataDir, "agent-config.json")),
+              null,
+              service.dataDir,
+            );
+            const loaded = service.loadProject(projectId);
+            const firstTarget = loaded.parsed.manifest.targets[0]!;
+            const cache = readAnalysisCache(service.dataDir, projectId);
+            let contentDigest = cache.entry?.identity.contentDigest ?? null;
+            if (firstTarget.type === "static-dir") {
+              try {
+                const gameDir = path.resolve(loaded.baseDir, firstTarget.dir);
+                contentDigest = computeBuildManifest(gameDir).digest;
+              } catch {
+                contentDigest = null;
+              }
+            }
+            let cacheState: string;
+            let currentKey: string | null = null;
+            if (cache.corrupt) {
+              cacheState = "corrupt";
+            } else if (!cache.entry) {
+              cacheState = "missing";
+            } else {
+              const computed = computeAnalysisCacheKey({
+                projectId,
+                targetType: firstTarget.type,
+                targetIdentity: firstTarget.type === "static-dir"
+                  ? `static-dir:${path.resolve(loaded.baseDir, firstTarget.dir)}`
+                  : `${firstTarget.type}:${firstTarget.url}`,
+                contentDigest,
+                analyzer: config.analysisEngine,
+                provider: config.provider,
+                model: config.model,
+                baseUrl: config.baseUrl,
+                language: config.language,
+                contextSize: config.contextSize ?? null,
+                inputPrice: config.inputPrice ?? null,
+                outputPrice: config.outputPrice ?? null,
+                cacheReadPrice: config.cacheReadPrice ?? null,
+                timeoutMs: config.timeoutMs ?? 90000,
+                maxRetries: config.maxRetries ?? 2,
+                externalTransferConsent: config.allowExternalModel,
+              });
+              currentKey = computed.key;
+              cacheState = evaluateAnalysisCache(cache.entry, computed.key, Date.now(), false);
+            }
+            withMeta = {
+              ...saved,
+              cacheState,
+              cacheKey: cache.entry?.key ?? null,
+              cacheExpiresAt: cache.entry?.expiresAt ?? null,
+              cacheIdentity: cache.entry?.identity
+                ? {
+                    analyzer: cache.entry.identity.analyzer,
+                    provider: cache.entry.identity.provider,
+                    model: cache.entry.identity.model,
+                    promptRevision: cache.entry.identity.promptRevision,
+                    schemaRevision: cache.entry.identity.schemaRevision,
+                    externalTransferConsent: cache.entry.identity.externalTransferConsent,
+                  }
+                : null,
+            };
+          } catch {
+            withMeta = saved;
+          }
+        }
+        sendJson(res, 200, job ? { ...withMeta, running: true, startedAt: job.startedAt, logs: job.logs } : withMeta);
         return;
       }
 
       if (method === "POST" && segments.length === 4 && segments[1] === "projects" && segments[3] === "analyze") {
         const projectId = segments[2]!;
+        const forceRefresh = url.searchParams.get("refresh") === "1";
         if (url.searchParams.get("stream") !== "1") {
           const controller = new AbortController();
           res.once("close", () => {
             if (!res.writableEnded) controller.abort();
           });
-          const result = await runAnalysis(projectId, controller.signal, () => {});
+          const result = await runAnalysis(projectId, controller.signal, () => {}, { forceRefresh });
           if (!res.destroyed) sendJson(res, 200, result);
           return;
         }
@@ -1164,7 +1362,7 @@ export async function startUiServer(options: UiServerOptions = {}): Promise<UiSe
         job.listeners.add(emit);
         if (!current) {
           analysisJobs.set(projectId, job);
-          void runBackgroundAnalysis(projectId, job);
+          void runBackgroundAnalysis(projectId, job, { forceRefresh });
         }
         return;
       }
@@ -1388,6 +1586,12 @@ export async function startUiServer(options: UiServerOptions = {}): Promise<UiSe
           }
           if (segments.length === 4 && segments[3] === "events" && method === "GET") {
             const initialRun = service.getRun(runId);
+            const queryAfter = parseIntegerParam(url.searchParams.get("afterSeq"), -1, -1, Number.MAX_SAFE_INTEGER);
+            const rawLastEventId = req.headers["last-event-id"];
+            const headerSeq = typeof rawLastEventId === "string" && /^\d+$/.test(rawLastEventId.trim())
+              ? Number(rawLastEventId.trim())
+              : -1;
+            const afterSeq = Math.max(queryAfter, headerSeq);
             res.writeHead(200, {
               ...SECURITY_HEADERS,
               "Content-Type": "text/event-stream; charset=utf-8",
@@ -1395,23 +1599,35 @@ export async function startUiServer(options: UiServerOptions = {}): Promise<UiSe
               Connection: "keep-alive",
               "X-Accel-Buffering": "no",
             });
-            let lastSeq = -1;
+            const runDir = service.runDir(runId);
+            const rawTimelinePath = path.join(runDir, "timeline.jsonl");
+            const gzTimelinePath = path.join(runDir, "timeline.jsonl.gz");
+            const tail = new TimelineTail(rawTimelinePath, { initialLastSeq: afterSeq, maxEventsPerPoll: 1000 });
+            let lastSeq = afterSeq;
             let lastRunJson = "";
             let closed = false;
+            let ticking = false;
             let timer: NodeJS.Timeout | undefined;
-            const sendEvent = (event: string, data: unknown): void => {
-              if (closed) return;
-              res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+            const sendEvent = (event: string, data: unknown, id?: number): string => {
+              if (closed) return "ok";
+              const idLine = id === undefined ? "" : `id: ${id}\n`;
+              return res.write(`${idLine}event: ${event}\ndata: ${JSON.stringify(data)}\n\n`) === false
+                ? "backpressure"
+                : "ok";
             };
             const cleanup = (): void => {
               if (closed) return;
               closed = true;
               clearInterval(timer);
               activeStreams.delete(cleanup);
+              void tail.close().catch(() => {});
             };
             activeStreams.add(cleanup);
-            const tick = (): void => {
-              if (closed) return;
+            const tick = async (): Promise<void> => {
+              if (closed || ticking) return;
+              // Bounded backpressure: pause polling while the client socket is full.
+              if (res.writableNeedDrain) return;
+              ticking = true;
               try {
                 const run = service.getRun(runId);
                 const json = JSON.stringify(run);
@@ -1419,33 +1635,39 @@ export async function startUiServer(options: UiServerOptions = {}): Promise<UiSe
                   lastRunJson = json;
                   sendEvent("run", run);
                 }
-                const events = service.getTimeline(runId, lastSeq);
-                if (events.length > 0) {
-                  lastSeq = events[events.length - 1]!.seq;
-                  sendEvent("timeline", events);
+                const result = await tail.poll();
+                if (result.events.length > 0) {
+                  lastSeq = result.events[result.events.length - 1]!.seq;
+                  sendEvent("timeline", result.events, lastSeq);
                 }
                 if (isTerminalState(run.state)) {
-                  const finalEvents = service.getTimeline(runId, lastSeq);
-                  if (finalEvents.length > 0) {
-                    lastSeq = finalEvents[finalEvents.length - 1]!.seq;
-                    sendEvent("timeline", finalEvents);
+                  const timelineExists =
+                    fs.existsSync(rawTimelinePath) || fs.existsSync(gzTimelinePath);
+                  if (result.done || (!timelineExists && result.events.length === 0)) {
+                    sendEvent("end", { runId, state: run.state, lastSeq });
+                    cleanup();
+                    res.end();
                   }
-                  sendEvent("end", { runId, state: run.state });
-                  cleanup();
-                  res.end();
                 }
               } catch (err) {
                 sendEvent("error", { message: err instanceof Error ? err.message : String(err) });
                 cleanup();
                 res.end();
+              } finally {
+                ticking = false;
               }
             };
             res.on("close", cleanup);
-            timer = setInterval(tick, pollMs);
+            res.on("drain", () => {
+              if (!closed) void tick();
+            });
+            timer = setInterval(() => {
+              void tick();
+            }, pollMs);
             timer.unref?.();
             sendEvent("run", initialRun);
             lastRunJson = JSON.stringify(initialRun);
-            tick();
+            void tick();
             return;
           }
         }

@@ -170,6 +170,7 @@ program
         state: run.state,
         verdict: run.verdict,
         stopReason: run.stopReason,
+        goalVerification: run.goalVerification ?? null,
         created: result.created,
         findingsCount: service.store.countFindings(run.runId),
       });
@@ -341,6 +342,7 @@ program
   .option("--poll-ms <ms>", "Poll interval", "250")
   .option("--lease-ttl-ms <ms>", "Lease TTL", "5000")
   .option("--concurrency <n>", "Bounded parallel runs (1-4, default 1)", "1")
+  .option("--shutdown-grace-ms <ms>", "Grace period before cancelling active runs on shutdown", "10000")
   .option("--headed", "Run Chromium headed (debug)", false)
   .action(async (opts) => {
     const handle = startWorker({
@@ -349,16 +351,22 @@ program
       pollMs: Number(opts.pollMs) || 250,
       leaseTtlMs: Number(opts.leaseTtlMs) || 5000,
       concurrency: Number(opts.concurrency) || 1,
+      shutdownGraceMs: Number(opts.shutdownGraceMs) || 10000,
       headless: !opts.headed,
       log: (line) => process.stderr.write(`[worker] ${line}\n`),
     });
     process.stderr.write(`[worker] started ${handle.workerId}\n`);
-    let stopping = false;
+    let signals = 0;
     const stop = () => {
-      if (stopping) return;
-      stopping = true;
-      process.stderr.write("[worker] stopping after current run\n");
-      void handle.stop();
+      signals++;
+      if (signals === 1) {
+        process.stderr.write(`[worker] drain grace ${Number(opts.shutdownGraceMs) || 10000}ms; send signal again to cancel active runs immediately\n`);
+        void handle.stop();
+        return;
+      }
+      process.stderr.write("[worker] second signal: cancelling active runs and finalizing evidence\n");
+      handle.cancelActive();
+      void handle.stop({ immediate: true });
     };
     process.on("SIGINT", stop);
     process.on("SIGTERM", stop);
@@ -375,6 +383,7 @@ program
   .option("--allow-lan", "Allow access from the local network (binds 0.0.0.0 by default)", false)
   .option("--with-worker", "Also start the playtest worker in the same process", false)
   .option("--concurrency <n>", "Bounded parallel runs when --with-worker is enabled (1-4, default 1)", "1")
+  .option("--shutdown-grace-ms <ms>", "Grace period before cancelling active runs on shutdown", "10000")
   .action(async (opts) => {
     const port = Number(opts.port);
     if (!Number.isInteger(port) || port < 0 || port > 65535) {
@@ -392,6 +401,7 @@ program
             pollMs: 250,
             leaseTtlMs: 5000,
             concurrency: Number(opts.concurrency) || 1,
+            shutdownGraceMs: Number(opts.shutdownGraceMs) || 10000,
             headless: true,
             log: (line) => process.stderr.write(`[worker] ${line}\n`),
           })
@@ -417,12 +427,22 @@ program
       }
       const { promise, resolve } = Promise.withResolvers<void>();
       let closing = false;
+      let signals = 0;
       const stop = () => {
-        if (closing) return;
+        signals++;
+        if (closing) {
+          if (signals >= 2 && worker) {
+            process.stderr.write("[ui] second signal: cancelling active runs\n");
+            worker.cancelActive();
+            void worker.stop({ immediate: true });
+          }
+          return;
+        }
         closing = true;
+        process.stderr.write("[ui] shutting down (draining worker; send signal again to cancel active runs)\n");
         void Promise.all([
           handle.close(),
-          worker ? worker.stop().then(() => worker.done) : Promise.resolve(),
+          worker ? worker.stop() : Promise.resolve(),
         ]).finally(() => resolve());
       };
       process.on("SIGINT", stop);

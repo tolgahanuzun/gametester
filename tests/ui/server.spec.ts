@@ -298,7 +298,9 @@ describe("agent configuration", () => {
     };
     let request = "";
     let route = "";
+    let modelRequests = 0;
     const mock = http.createServer(async (req, res) => {
+      modelRequests++;
       route = req.url ?? "";
       request = (await buffer(req)).toString();
       res.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify(analysis) } }] }));
@@ -311,23 +313,49 @@ describe("agent configuration", () => {
       const result = await post(endpoint, {});
       expect(result.status, result.body.toString().slice(0, 150)).toBe(200);
       const data = JSON.parse(result.body.toString());
-      expect(data).toMatchObject({ ok: true, language: "en", analysis });
+      expect(data).toMatchObject({ ok: true, language: "en", analysis, cached: false, cacheState: "miss" });
       const snapshot = await saved();
       expect(snapshot).toEqual({ ...data, found: true, engine: "api", savedAt: expect.any(String) });
       expect(data.screenshotDataUrl).toMatch(/^data:image\/jpeg;base64,\/9j/);
       expect(route).toBe("/v1/chat/completions");
+      expect(modelRequests).toBe(1);
       const { messages } = JSON.parse(request);
       expect(messages[0].content).toContain("Respond in English.");
       expect(messages[1].content[1].image_url.url).toBe(data.screenshotDataUrl);
       expect(JSON.parse(messages[1].content[0].text)).toHaveProperty("canvasCount");
+
+      // Same immutable build + config + prompt/schema revision + consent => cache hit, 0 model requests.
+      const hit = await post(endpoint, {});
+      expect(hit.status).toBe(200);
+      const hitData = JSON.parse(hit.body.toString());
+      expect(hitData).toMatchObject({ ok: true, analysis, cached: true, cacheState: "hit" });
+      expect(modelRequests).toBe(1);
+      expect(await saved()).toEqual(snapshot);
+      const meta = JSON.parse((await rawRequest(server.port, "/api/projects/" + projectId + "/analysis?meta=1")).body.toString());
+      expect(meta).toMatchObject({ found: true, cacheState: "hit" });
+      expect(meta.cacheIdentity).toMatchObject({ analyzer: "api", provider: "openai-compat", model: "vision" });
+      expect(JSON.stringify(meta)).not.toContain("secret");
+
+      // Config change invalidates the cache.
+      await save({ language: "en", provider: "openai-compat", model: "vision-2", baseUrl: "http://127.0.0.1:" + address.port + "/v1" });
+      const invalidated = await post(endpoint, {});
+      expect(invalidated.status).toBe(200);
+      const invalidatedData = JSON.parse(invalidated.body.toString());
+      expect(invalidatedData).toMatchObject({ cached: false, cacheState: "stale", analysis });
+      expect(modelRequests).toBe(2);
+      const refreshedSnapshot = await saved();
+      expect(refreshedSnapshot.savedAt).not.toBe(snapshot.savedAt);
+
       const { goal, profile } = data.analysis.proposals[1];
       const input = { projectId, scenarioId: "explore", profileId: profile, goal };
       const run = JSON.parse((await post("/api/runs", input)).body.toString()).run;
       expect(service.store.getRunSnapshot(run.runId)).toMatchObject({ scenario: { goal }, profile: { id: profile } });
       expect(service.loadProject(projectId).parsed.scenarios.get("explore")?.goal).not.toBe(goal);
       analysis.proposals.pop();
-      expect((await post(endpoint, {})).status).toBe(502);
-      expect(await saved()).toEqual(snapshot);
+      // Explicit refresh bypasses cache and fails without overwriting the saved result.
+      expect((await post(endpoint + "?refresh=1", {})).status).toBe(502);
+      expect(modelRequests).toBe(4);
+      expect(await saved()).toEqual(refreshedSnapshot);
       service.deleteProject(projectId);
       expect(await saved()).toEqual({ found: false });
     } finally {
@@ -812,7 +840,7 @@ describe("QA templates, batches, builds and project lifecycle", () => {
     expect(service.store.getRunSnapshot(run.runId)).toMatchObject({
       scenario: { goal },
       preset: {
-        maxWallMs: 10_800_000, maxActions: 7200, maxModelCalls: 2700,
+        maxWallMs: 10_800_000, maxActions: 7200, maxModelCalls: 0,
         maxArtifactBytes: 500_000_000, maxIdleMs: 30_000,
       },
     });
@@ -966,5 +994,73 @@ describe("QA templates, batches, builds and project lifecycle", () => {
     const migratedFile = fs.readFileSync(path.join(dataDir, "agent-config.json"), "utf8");
     expect(migratedFile).not.toContain("legacy-plain");
     expect(JSON.parse(fs.readFileSync(path.join(dataDir, "secrets.json"), "utf8")).secrets.default).toBe("legacy-plain");
+  });
+
+  it("validates selections and clears stale references on clear or delete", async () => {
+    const settings = {
+      language: "en", provider: "openai-compat", baseUrl: "http://127.0.0.1:11434/v1", model: "base-model",
+      timeoutMs: 2000, maxRetries: 0, allowExternalModel: false, analysisEngine: "api",
+    };
+    const connections = [
+      { id: "local", name: "Local", baseUrl: "http://127.0.0.1:11434/v1", allowExternalModel: false },
+      { id: "cloud", name: "Cloud", baseUrl: "https://models.example.com/v1", allowExternalModel: true },
+    ];
+    const profiles = [
+      { id: "fast", name: "Fast", provider: "openai-compat", connectionId: "local", model: "fast-model", analysisEngine: "api" },
+      { id: "deep", name: "Deep", provider: "openai-compat", connectionId: "cloud", model: "deep-model", analysisEngine: "api" },
+    ];
+    const initialBody = {
+      ...settings, apiKey: "top-secret",
+      connections: [
+        { ...connections[0], apiKey: "local-secret" },
+        { ...connections[1], apiKey: "cloud-secret" },
+      ],
+      modelProfiles: profiles, activeProfileId: "fast", activeConnectionId: "local",
+    };
+    const initial = await post("/api/agent-config", initialBody);
+    expect(initial.status).toBe(200);
+
+    const preserved = await post("/api/agent-config", { ...settings, connections, modelProfiles: profiles });
+    expect(preserved.status).toBe(200);
+    expect(JSON.parse(preserved.body.toString())).toMatchObject({ activeProfileId: "fast", activeConnectionId: "local" });
+
+    const cleared = await post("/api/agent-config", {
+      ...settings, connections, modelProfiles: profiles, activeProfileId: null, activeConnectionId: null,
+    });
+    expect(cleared.status).toBe(200);
+    expect(JSON.parse(cleared.body.toString())).toMatchObject({ activeProfileId: null, activeConnectionId: null });
+
+    for (const bad of [
+      { ...settings, connections, modelProfiles: profiles, activeProfileId: "missing" },
+      { ...settings, connections, modelProfiles: profiles, activeConnectionId: "missing" },
+      { ...settings, connections, modelProfiles: [{ ...profiles[0], connectionId: "missing" }], activeProfileId: "fast" },
+    ]) {
+      const rejected = await post("/api/agent-config", bad);
+      expect(rejected.status).toBe(400);
+      expect(JSON.parse(rejected.body.toString())).toMatchObject({ error: "config_error" });
+    }
+
+    expect((await post("/api/agent-config", initialBody)).status).toBe(200);
+    const deleted = await post("/api/agent-config", {
+      ...settings, connections: [connections[1]!], modelProfiles: profiles,
+    });
+    expect(deleted.status).toBe(200);
+    const body = JSON.parse(deleted.body.toString());
+    expect(body.activeConnectionId).toBeNull();
+    expect(body.activeProfileId).toBe("fast");
+    expect(body.connections).toHaveLength(1);
+    expect(body.modelProfiles.find((p: { id: string }) => p.id === "fast").connectionId).toBeNull();
+    expect(body.modelProfiles.find((p: { id: string }) => p.id === "deep").connectionId).toBe("cloud");
+    const configFile = fs.readFileSync(path.join(dataDir, "agent-config.json"), "utf8");
+    expect(configFile).not.toContain("top-secret");
+    expect(configFile).not.toContain("local-secret");
+    expect(configFile).not.toContain("cloud-secret");
+    expect(JSON.parse(fs.readFileSync(path.join(dataDir, "secrets.json"), "utf8")).secrets["conn:cloud"]).toBe("cloud-secret");
+
+    const clearedActive = await post("/api/agent-config", {
+      ...settings, connections: [connections[1]!], modelProfiles: body.modelProfiles, activeProfileId: null,
+    });
+    expect(clearedActive.status).toBe(200);
+    expect(JSON.parse(clearedActive.body.toString()).activeProfileId).toBeNull();
   });
 });

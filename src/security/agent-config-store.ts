@@ -130,6 +130,14 @@ function mergeConnectionSecrets(
   });
 }
 
+function profileConnection(config: AgentConfigValue, profile: ModelProfile): AgentConnection | undefined {
+  if (profile.connectionId === null) return undefined;
+  if (profile.connectionId !== undefined) {
+    return config.connections?.find((c) => c.id === profile.connectionId);
+  }
+  return config.connections?.find((c) => c.id === config.activeConnectionId);
+}
+
 function applyProfileToTopLevel(
   config: AgentConfigValue,
   profile: ModelProfile,
@@ -161,6 +169,64 @@ function applyProfileToTopLevel(
 
 const LanguageOnly = z.object({ language: z.enum(["tr", "en"]) }).strict();
 
+function hasExplicitField(input: unknown, key: string): boolean {
+  return !!input && typeof input === "object" && !Array.isArray(input) &&
+    Object.prototype.hasOwnProperty.call(input, key) &&
+    (input as Record<string, unknown>)[key] !== undefined;
+}
+
+/**
+ * Resolve profile connection bindings: absent preserves the previous binding,
+ * null clears it, and references to a connection removed in this update are
+ * cleared instead of kept stale. Any other unknown connection id is rejected.
+ */
+function normalizeProfiles(
+  incoming: ModelProfile[] | undefined,
+  previous: ModelProfile[] | undefined,
+  connectionIds: Set<string>,
+): ModelProfile[] | undefined {
+  const source = incoming ?? previous;
+  if (!source) return undefined;
+  const prevById = new Map((previous ?? []).map((p) => [p.id, p]));
+  return source.map((profile) => {
+    const prev = prevById.get(profile.id);
+    let connectionId: string | null | undefined = profile.connectionId;
+    if (connectionId === undefined && prev) connectionId = prev.connectionId;
+    if (connectionId === null) return { ...profile, connectionId: null };
+    if (connectionId === undefined) return profile;
+    if (connectionIds.has(connectionId)) {
+      return profile.connectionId === undefined ? { ...profile, connectionId } : profile;
+    }
+    if (prev && prev.connectionId === connectionId) return { ...profile, connectionId: null };
+    throw new AgentConfigError("invalid_config", `Unknown connection "${connectionId}" for profile "${profile.id}".`);
+  });
+}
+
+/**
+ * Resolve an active selection field: absent preserves the previous value,
+ * null clears it, and a valid id assigns it. Unknown ids are rejected, except
+ * an id that was active before and whose target was removed in this update.
+ */
+function selectActiveId(
+  label: string,
+  explicit: boolean,
+  incoming: string | null | undefined,
+  previous: string | null | undefined,
+  available: Set<string>,
+  previousAvailable: Set<string>,
+): string | null | undefined {
+  const previousValue = previous ?? undefined;
+  if (!explicit) {
+    if (previousValue === undefined) return previous;
+    return available.has(previousValue) ? previousValue : null;
+  }
+  if (incoming === null) return null;
+  if (incoming === undefined) return previousValue && available.has(previousValue) ? previousValue : null;
+  if (available.has(incoming)) return incoming;
+  if (incoming === previousValue && previousAvailable.has(incoming)) return null;
+  throw new AgentConfigError("invalid_config", `Unknown ${label} "${incoming}".`);
+}
+
 /**
  * Persist an agent configuration update. Secrets are written to secrets.json;
  * agent-config.json never contains plaintext keys. Backward-compatible with
@@ -173,12 +239,37 @@ export function saveAgentConfig(file: string, dataDir: string, body: unknown): A
   const input = languageOnly.success ? { ...previous, ...languageOnly.data } : body;
   let config = AgentConfig.parse(input);
 
+  const nextConnectionList = config.connections ?? previous.connections;
+  const connectionIds = new Set((nextConnectionList ?? []).map((c) => c.id));
+  const profiles = normalizeProfiles(config.modelProfiles, previous.modelProfiles, connectionIds);
+  const profileIds = new Set((profiles ?? []).map((p) => p.id));
+  const explicitProfile = !languageOnly.success && hasExplicitField(input, "activeProfileId");
+  const explicitConnection = !languageOnly.success && hasExplicitField(input, "activeConnectionId");
+  const activeProfileId = selectActiveId(
+    "profile",
+    explicitProfile,
+    config.activeProfileId,
+    previous.activeProfileId,
+    profileIds,
+    new Set((previous.modelProfiles ?? []).map((p) => p.id)),
+  );
+  const activeConnectionId = selectActiveId(
+    "connection",
+    explicitConnection,
+    config.activeConnectionId,
+    previous.activeConnectionId,
+    connectionIds,
+    new Set((previous.connections ?? []).map((c) => c.id)),
+  );
+
   // Connections: store each provided key under its own secretRef.
   const connections = mergeConnectionSecrets(config.connections, previous.connections, secrets);
   config = {
     ...config,
     connections,
-    modelProfiles: config.modelProfiles ?? previous.modelProfiles,
+    modelProfiles: profiles,
+    activeProfileId,
+    activeConnectionId,
   };
 
   // Top-level key: keep the previous key only when the endpoint is unchanged.
@@ -205,26 +296,16 @@ export function saveAgentConfig(file: string, dataDir: string, body: unknown): A
   config = { ...config, secretRef: topRef, apiKey: "" };
 
   // Reusable model profiles + active profile sync.
-  if (config.modelProfiles) {
-    const prevProfiles = new Map((previous.modelProfiles ?? []).map((p) => [p.id, p]));
-    config = {
-      ...config,
-      modelProfiles: config.modelProfiles.map((profile) => {
-        const prev = prevProfiles.get(profile.id);
-        return prev && profile.connectionId === undefined ? { ...profile, connectionId: prev.connectionId } : profile;
-      }),
-    };
-  }
-  const activeProfile = config.activeProfileId
-    ? config.modelProfiles?.find((p) => p.id === config.activeProfileId)
+  const activeProfile = activeProfileId
+    ? config.modelProfiles?.find((p) => p.id === activeProfileId)
     : undefined;
   if (activeProfile) {
-    const connection = activeProfile.connectionId
-      ? config.connections?.find((c) => c.id === activeProfile.connectionId)
-      : config.connections?.find((c) => c.id === config.activeConnectionId);
+    const connection = profileConnection(config, activeProfile);
     config = applyProfileToTopLevel(config, activeProfile, connection, secrets);
-  } else if (config.activeConnectionId) {
-    const connection = config.connections?.find((c) => c.id === config.activeConnectionId);
+    // A valid or explicitly cleared activeConnectionId from the request wins over profile sync.
+    if (explicitConnection) config = { ...config, activeConnectionId };
+  } else if (activeConnectionId) {
+    const connection = config.connections?.find((c) => c.id === activeConnectionId);
     if (connection) {
       const ref = connection.secretRef ?? secretRefForConnection(connection.id);
       config = {
@@ -267,9 +348,7 @@ export function resolveEffectiveAgentConfig(
   }
   const profile = config.modelProfiles?.find((p) => p.id === id);
   if (!profile) return config;
-  const connection = profile.connectionId
-    ? config.connections?.find((c) => c.id === profile.connectionId)
-    : config.connections?.find((c) => c.id === config.activeConnectionId);
+  const connection = profileConnection(config, profile);
   const secretRef = connection?.secretRef ?? config.secretRef;
   const key = secrets?.get(secretRef) ?? config.apiKey;
   return {

@@ -298,6 +298,7 @@ export const JS_VIEWS = `  var scalePreset = ${scalePreset.toString()};
   };
 
   var analyze = byId('analyze');
+  var analyzeRefresh = byId('analyze-refresh');
   var results = byId('analysis');
   var logs = byId('logs-body');
   var logBadge = byId('logs-status');
@@ -312,10 +313,11 @@ export const JS_VIEWS = `  var scalePreset = ${scalePreset.toString()};
     logs.append(line);
     logs.scrollTop = logs.scrollHeight;
   }
-  async function streamAnalysis(projectId, signal, saved) {
+  async function streamAnalysis(projectId, signal, saved, forceRefresh) {
     var replay = saved ? saved.logs.length : 0;
     var resume = saved ? '&resume=' + encodeURIComponent(saved.startedAt) : '';
-    var response = await fetch('/api/projects/' + encodeURIComponent(projectId) + '/analyze?stream=1' + resume, {
+    var refresh = forceRefresh ? '&refresh=1' : '';
+    var response = await fetch('/api/projects/' + encodeURIComponent(projectId) + '/analyze?stream=1' + resume + refresh, {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}', signal: signal
     });
     if (saved && response.status === 409) {
@@ -365,6 +367,7 @@ export const JS_VIEWS = `  var scalePreset = ${scalePreset.toString()};
     if (logs) logs.replaceChildren(el('p', 'empty', t('nw.logsEmpty')));
     logStatus('');
     if (analyze) { analyze.disabled = !state.project; analyze.textContent = t('nw.analyze'); }
+    if (analyzeRefresh) { analyzeRefresh.disabled = !state.project; }
   }
   function setMsg(text, isError) {
     var node = byId('form-msg');
@@ -444,7 +447,9 @@ export const JS_VIEWS = `  var scalePreset = ${scalePreset.toString()};
     if (!preset) { box.appendChild(el('p', 'hint', '—')); return; }
     if (!byId('duration-minutes').checkValidity()) return;
     preset = scalePreset(preset, selectedMinutes());
-    [['nw.budgetWall', fmtMs(preset.maxWallMs)], ['nw.budgetActions', preset.maxActions], ['nw.budgetModels', preset.maxModelCalls], ['nw.budgetArtifacts', fmtBytes(preset.maxArtifactBytes)]].forEach(function (row) {
+    var rows = [['nw.budgetWall', fmtMs(preset.maxWallMs)], ['nw.budgetActions', preset.maxActions], ['nw.budgetModels', preset.maxModelCalls], ['nw.budgetAttempts', preset.maxModelAttempts !== undefined ? preset.maxModelAttempts : preset.maxModelCalls], ['nw.budgetArtifacts', fmtBytes(preset.maxArtifactBytes)]];
+    if (preset.maxCostUsd !== undefined) rows.push(['nw.budgetCost', '$' + preset.maxCostUsd]);
+    rows.forEach(function (row) {
       var item = el('div', 'budget-item');
       item.append(el('div', 'k', t(row[0])), el('div', 'v', String(row[1])));
       box.appendChild(item);
@@ -462,7 +467,7 @@ export const JS_VIEWS = `  var scalePreset = ${scalePreset.toString()};
       resetAnalysis();
       fillProjectSelects(d, false);
       var restore = state.analysisRequest = new AbortController();
-      api('/api/projects/' + encodeURIComponent(projectId) + '/analysis', { signal: restore.signal }).then(function (saved) {
+      api('/api/projects/' + encodeURIComponent(projectId) + '/analysis?meta=1', { signal: restore.signal }).then(function (saved) {
         if (restore.signal.aborted || state.project !== d) return;
         state.analysisLoaded = true;
         if (saved.running) showAnalysisStream(saved);
@@ -484,7 +489,12 @@ export const JS_VIEWS = `  var scalePreset = ${scalePreset.toString()};
     state.analysisData = data;
     state.analysisSaved = !!saved;
     results.replaceChildren();
-    if (saved) results.append(el('small', 'hint', t('nw.savedAnalysis') + ' · ' + data.engine + ' · ' + fmtDate(data.savedAt)));
+    if (saved) {
+      var cacheTag = (data.cached || data.cacheState === 'hit') ? ' · ' + t('nw.cacheHit') : (data.cacheState && data.cacheState !== 'missing' ? ' · ' + t('nw.cacheStale') + ' (' + data.cacheState + ')' : '');
+      results.append(el('small', 'hint', t('nw.savedAnalysis') + ' · ' + data.engine + ' · ' + fmtDate(data.savedAt) + cacheTag));
+    } else if (data.cached) {
+      results.append(el('small', 'hint', t('nw.cacheHit')));
+    }
     var analysis = data.analysis;
     var overview = el('article', 'block');
     var image = document.createElement('img');
@@ -536,8 +546,9 @@ export const JS_VIEWS = `  var scalePreset = ${scalePreset.toString()};
       results.append(card);
     });
   }
-  analyze.onclick = function () { showAnalysisStream(null); };
-  async function showAnalysisStream(saved) {
+  analyze.onclick = function () { showAnalysisStream(null, false); };
+  if (analyzeRefresh) analyzeRefresh.onclick = function () { showAnalysisStream(null, true); };
+  async function showAnalysisStream(saved, forceRefresh) {
     if (!state.project) return;
     if (state.analysisRequest) { try { state.analysisRequest.abort(); } catch (e) {} }
     var request = state.analysisRequest = new AbortController();
@@ -548,11 +559,12 @@ export const JS_VIEWS = `  var scalePreset = ${scalePreset.toString()};
     var project = state.project;
     var language = state.lang;
     analyze.disabled = true;
+    if (analyzeRefresh) analyzeRefresh.disabled = true;
     analyze.textContent = t('nw.analyzing');
     results.replaceChildren();
     state.analysisData = null;
     try {
-      var data = await streamAnalysis(project.projectId, request.signal, saved);
+      var data = await streamAnalysis(project.projectId, request.signal, saved, forceRefresh === true);
       if (request.signal.aborted) return;
       logStatus('Done');
       if (project !== state.project || language !== state.lang) return;
@@ -566,6 +578,7 @@ export const JS_VIEWS = `  var scalePreset = ${scalePreset.toString()};
     } finally {
       if (!request.signal.aborted && project === state.project) {
         analyze.disabled = false;
+        if (analyzeRefresh) analyzeRefresh.disabled = false;
         analyze.textContent = t('nw.analyze');
       }
     }
@@ -772,6 +785,7 @@ export const JS_VIEWS = `  var scalePreset = ${scalePreset.toString()};
       pills.appendChild(el('span', 'pill st-' + run.state, t('run.lifecycle') + ': ' + run.state));
       pills.appendChild(el('span', 'pill vd-' + (run.verdict || 'none'), t('run.verdict') + ': ' + (run.verdict || '—')));
       if (run.stopReason) pills.appendChild(el('span', 'pill', t('run.stopReason') + ': ' + run.stopReason));
+      if (run.goalVerification) pills.appendChild(el('span', 'pill', t('run.goalVerification') + ': ' + run.goalVerification));
       if (run.errorMessage) pills.appendChild(el('span', 'pill st-failed', t('run.error') + ': ' + run.errorMessage));
       if (Array.isArray(data.history) && data.history.length > 1) {
         pills.appendChild(el('span', 'pill', t('run.history') + ':'));
@@ -844,6 +858,7 @@ export const JS_VIEWS = `  var scalePreset = ${scalePreset.toString()};
       stats.appendChild(statBox(t('run.artifactBytes'), fmtBytes(run.artifactBytes), true));
       stats.appendChild(statBox(t('run.findings'), data.findingsCount, true));
       stats.appendChild(statBox(t('run.stopReason'), run.stopReason || '—', true));
+      stats.appendChild(statBox(t('run.goalVerification'), run.goalVerification || '—', true));
       stats.appendChild(statBox(t('run.started'), fmtDate(run.startedAt), true));
       stats.appendChild(statBox(t('run.finished'), fmtDate(run.finishedAt), true));
       stats.appendChild(statBox(t('run.project'), run.projectId));
@@ -1095,7 +1110,8 @@ export const JS_VIEWS = `  var scalePreset = ${scalePreset.toString()};
   }
   function connectEvents(runId) {
     if (typeof EventSource === 'undefined') { loadTimeline(runId); return; }
-    var src = new EventSource('/api/runs/' + encodeURIComponent(runId) + '/events');
+    var eventsUrl = '/api/runs/' + encodeURIComponent(runId) + '/events' + (state.lastSeq >= 0 ? '?afterSeq=' + state.lastSeq : '');
+    var src = new EventSource(eventsUrl);
     state.source = src;
     src.addEventListener('run', function (ev) {
       if (state.selected !== runId) return;
@@ -1256,7 +1272,7 @@ export const JS_VIEWS = `  var scalePreset = ${scalePreset.toString()};
     fields.inputPrice.value = p.inputPrice ?? '';
     fields.outputPrice.value = p.outputPrice ?? '';
     fields.cacheReadPrice.value = p.cacheReadPrice ?? '';
-    if (p.connectionId) byId('connection-select').value = p.connectionId;
+    byId('connection-select').value = p.connectionId || '';
     providerChanged();
   };
   byId('connection-save').onclick = async function () {
@@ -1302,8 +1318,7 @@ export const JS_VIEWS = `  var scalePreset = ${scalePreset.toString()};
       outputPrice: fields.outputPrice.value === '' ? null : fields.outputPrice.valueAsNumber,
       cacheReadPrice: fields.cacheReadPrice.value === '' ? null : fields.cacheReadPrice.valueAsNumber
     };
-    var connId = byId('connection-select').value;
-    if (connId) profile.connectionId = connId;
+    profile.connectionId = byId('connection-select').value || null;
     var profiles = (cfg.modelProfiles || []).filter(function (p) { return p.id !== id; }).concat([profile]);
     try {
       var res = await api('/api/agent-config', { method: 'POST', headers: { 'Content-Type': 'application/json' },
