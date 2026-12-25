@@ -186,6 +186,8 @@ function narrowVisionLevels(levels: GameMap["levels"], observation: Observation)
 
 const MAX_INFERRED_NO_EFFECT_STREAK = 2;
 const MAX_INFERRED_WITHOUT_MODEL = 8;
+const MAX_INFERRED_STATE_VISITS = 2;
+const MAX_INFERRED_NO_PROGRESS_OSCILLATIONS = 2;
 
 export class IntelligenceSession {
   readonly counters = { mapLookups: 0, mappedActions: 0, verifiedTransitions: 0, guardMisses: 0, learnedReorders: 0, visualFallbacks: 0, inferredActions:0 };
@@ -198,6 +200,10 @@ export class IntelligenceSession {
   private inferredNoEffectStreak = 0;
   private inferredSinceModelCall = 0;
   private inferredFallbackNeeded = false;
+  private inferredStateVisits = new Map<string, number>();
+  private inferredLastCellCount: number | null = null;
+  private inferredOscillationStreak = 0;
+  private inferredLoopDetected = false;
   private attempt = 1;
   private lastLevel: string | null = null;
   private lastPhase: RenderedBoard["phase"] | null = null;
@@ -221,6 +227,17 @@ export class IntelligenceSession {
     this.inferredFallbackNeeded = false;
   }
 
+  private resetInferredTracking(clearSuppressed = true) {
+    if (clearSuppressed) this.inferredSuppressedActions.clear();
+    this.inferredNoEffectStreak = 0;
+    this.inferredSinceModelCall = 0;
+    this.inferredFallbackNeeded = false;
+    this.inferredStateVisits.clear();
+    this.inferredLastCellCount = null;
+    this.inferredOscillationStreak = 0;
+    this.inferredLoopDetected = false;
+  }
+
   recordModelDecision() {
     this.inferredSinceModelCall = 0;
     this.inferredNoEffectStreak = 0;
@@ -232,23 +249,43 @@ export class IntelligenceSession {
     outcome: { kind: string; boardPixelRatio?: number | null; visibleChanged: boolean; scopeChanged?: boolean },
   ) {
     if (outcome.scopeChanged) {
-      this.inferredSuppressedActions.clear();
-      this.inferredNoEffectStreak = 0;
-      this.inferredSinceModelCall = 0;
-      this.inferredFallbackNeeded = false;
+      this.resetInferredTracking(true);
       return;
     }
     if (guard.before.confidence === "observed") return;
     this.inferredSinceModelCall++;
+    const fp = boardFingerprint(guard.before);
+    const cellsNow = guard.before.pieces.reduce((sum, p) => sum + p.cells.length, 0);
+    if (this.inferredLastCellCount !== null && cellsNow < this.inferredLastCellCount) {
+      // Genuine progress (cells exited the board): clear oscillation memory.
+      this.inferredStateVisits.clear();
+      this.inferredOscillationStreak = 0;
+      this.inferredLoopDetected = false;
+    }
+    this.inferredLastCellCount = cellsNow;
+    const visits = (this.inferredStateVisits.get(fp) ?? 0) + 1;
+    this.inferredStateVisits.set(fp, visits);
+    const actionKey = `${fp}|${JSON.stringify(guard.action)}`;
     const noEffect = outcome.kind === "no_meaningful_change" || !outcome.visibleChanged;
     if (noEffect) {
       this.inferredNoEffectStreak++;
-      this.inferredSuppressedActions.add(`${boardFingerprint(guard.before)}|${JSON.stringify(guard.action)}`);
+      this.inferredSuppressedActions.add(actionKey);
       if (this.inferredNoEffectStreak >= MAX_INFERRED_NO_EFFECT_STREAK) {
         this.inferredFallbackNeeded = true;
       }
     } else {
       this.inferredNoEffectStreak = 0;
+    }
+    // Oscillation/ping-pong guard: if we keep returning to the same board
+    // state without reducing remaining cells, suppress the repeating move and
+    // hand control back to the LLM.
+    if (visits >= MAX_INFERRED_STATE_VISITS) {
+      this.inferredSuppressedActions.add(actionKey);
+      this.inferredOscillationStreak++;
+      if (this.inferredOscillationStreak >= MAX_INFERRED_NO_PROGRESS_OSCILLATIONS) {
+        this.inferredLoopDetected = true;
+        this.inferredFallbackNeeded = true;
+      }
     }
     if (this.inferredSinceModelCall >= MAX_INFERRED_WITHOUT_MODEL) {
       this.inferredFallbackNeeded = true;
@@ -261,10 +298,7 @@ export class IntelligenceSession {
       this.attempt++;
       this.queue = [];
       this.suppressedFingerprint = null;
-      this.inferredSuppressedActions.clear();
-      this.inferredNoEffectStreak = 0;
-      this.inferredSinceModelCall = 0;
-      this.inferredFallbackNeeded = false;
+      this.resetInferredTracking(true);
     }
     if (raw?.level) { this.lastLevel = raw.level; this.lastPhase = raw.phase; }
     this.board = materializeBoard(this.config, observation, raw, this.attempt, expected ?? this.board);
@@ -317,7 +351,14 @@ export class IntelligenceSession {
     const levelDef = map.levels.find((v) => v.id === board.levelId);
     const gateRules = levelDef ? describeGateRequirements(levelDef) : [];
     const tacticHints = describeTopTactics(this.tactics, board.levelId, 8);
-    base.lessons = [...new Set([...gateRules, ...verifiedLessons, ...tacticHints])];
+    const loopHints = this.inferredLoopDetected
+      ? [
+          `LOOP DETECTED on ${board.levelId}: repeated sliding returned to the same board state without clearing any cells. ` +
+          `Do NOT slide the same piece back and forth. If a piece shows a warning/exclamation mark (!), is too wide for its gate, ` +
+          `or no valid exit exists, use Undo or Free Reset to restart cleanly.`,
+        ]
+      : [];
+    base.lessons = [...new Set([...loopHints, ...gateRules, ...verifiedLessons, ...tacticHints])];
     if (board.confidence==="observed" && boardFingerprint(board) === this.suppressedFingerprint) return { ...base, status: "guard_diverged" };
     if (board.confidence==="inferred" && this.inferredFallbackNeeded) {
       this.counters.visualFallbacks++;

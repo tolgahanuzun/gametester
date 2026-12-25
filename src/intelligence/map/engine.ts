@@ -567,7 +567,23 @@ function formatShapeId(shapeId: string, cellCountHint?: number): string {
   return `${maxR}x${maxC} shape (${count} cells, coords ${pts.map(([r, c]) => `${r},${c}`).join(" ")})`;
 }
 
-/** Concise human-readable gate shape/size constraints for LLM & planner advisories. */
+function gateOpeningSpan(gate: Gate): number {
+  const axis = gate.outward === "up" || gate.outward === "down" ? 1 : 0;
+  return new Set(gate.boundaryCells.map((cell) => cell[axis])).size;
+}
+
+function pieceSpanForGate(cells: readonly Cell[], gate: Gate): number {
+  const axis = gate.outward === "up" || gate.outward === "down" ? 1 : 0;
+  let min = Number.POSITIVE_INFINITY;
+  let max = Number.NEGATIVE_INFINITY;
+  for (const cell of cells) {
+    if (cell[axis] < min) min = cell[axis];
+    if (cell[axis] > max) max = cell[axis];
+  }
+  return max >= min ? max - min + 1 : 0;
+}
+
+/** Concise human-readable gate shape/size/aperture constraints for LLM & planner advisories. */
 export function describeGateRequirements(level: LevelMap): string[] {
   const hints: string[] = [];
   for (const gate of level.gates) {
@@ -577,22 +593,28 @@ export function describeGateRequirements(level: LevelMap): string[] {
     const shapePred = gate.accepts.all.find((p) => p.op === "shape_in");
     const minPred = gate.accepts.all.find((p) => p.op === "min_cells");
     const maxPred = gate.accepts.all.find((p) => p.op === "max_cells");
+    const fitsOpening = gate.accepts.all.some((p) => p.op === "fits_opening");
     const parts: string[] = [];
     if (shapePred && shapePred.op === "shape_in" && shapePred.values.length) {
       parts.push(`exact shape ${shapePred.values.map((v) => formatShapeId(v)).join(" or ")}`);
     }
     if (minPred && minPred.op === "min_cells") parts.push(`at least ${minPred.value} cells`);
     if (maxPred && maxPred.op === "max_cells") parts.push(`at most ${maxPred.value} cells`);
+    if (fitsOpening && gate.boundaryCells.length > 0) {
+      const span = gateOpeningSpan(gate);
+      const dim = gate.outward === "up" || gate.outward === "down" ? "width" : "height";
+      parts.push(`max ${dim} ${span} cell(s) to fit the opening`);
+    }
     if (!parts.length) continue;
     hints.push(
       `GATE RULE (${level.id}/${gate.id}, ${color}): requires ${parts.join(", ")}. ` +
-      `Do NOT merge ${color} pieces into any other shape/size — align pieces first before merging.`,
+      `Do NOT merge ${color} pieces into any incompatible shape/size/width — align pieces first before merging.`,
     );
   }
   return hints;
 }
 
-/** True when a merge creates the final piece of its color with a shape/size no gate accepts. */
+/** True when a merge creates a piece that can never fit/pass any compatible gate (wrong shape, too big, or wider/taller than opening). */
 function isDeadEndMerge(geometry: Geometry, action: SemanticAction, next: BoardState): boolean {
   if (action.kind !== "merge") return false;
   const merged = next.pieces.find((p) => p.id === action.pieceId);
@@ -609,6 +631,11 @@ function isDeadEndMerge(geometry: Geometry, action: SemanticAction, next: BoardS
     return maxPred && maxPred.op === "max_cells" && merged.cells.length > maxPred.value;
   });
   if (exceedsMax) return true;
+  const exceedsOpening = colorGates.every((g) => {
+    if (!g.accepts.all.some((p) => p.op === "fits_opening") || !g.boundaryCells.length) return false;
+    return pieceSpanForGate(merged.cells, g) > gateOpeningSpan(g);
+  });
+  if (exceedsOpening) return true;
   if (sameColorRemaining === 1) {
     return !colorGates.some((g) => gateAccepts(geometry, merged, g));
   }
