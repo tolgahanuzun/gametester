@@ -448,8 +448,14 @@ describe("opening-fit dead-end merge guard and oscillation detector", () => {
     const sig1 = session.recordEpisodeFailure("obs_fail_1", "deadlock", "L11");
     expect(sig1?.kind).toBe("dead_end_transition");
     expect(session.getLevelFailures("L11")).toBe(1);
-    const sig2 = session.recordEpisodeFailure("obs_fail_2", "deadlock", "L11");
-    expect(sig2).toBeNull();
+    // Repeated screenshot of the same open deadlock modal must NOT double-count or block a second move.
+    const dupSameEpisode = session.recordEpisodeFailure("obs_fail_2", "deadlock", "L11");
+    expect(dupSameEpisode).toBeNull();
+    expect(session.getLevelFailures("L11")).toBe(1);
+    // Once a new move succeeds (leaving the modal), a subsequent deadlock counts as episode #2.
+    session.recordOutcome({ before: stateB, action: { kind: "slide", pieceId: "p0", direction: "left", distanceCells: 1 }, expected: stateA }, { kind: "observed_change", visibleChanged: true });
+    const sig2 = session.recordEpisodeFailure("obs_fail_3", "deadlock", "L11");
+    expect(sig2?.kind).toBe("dead_end_transition");
     expect(session.getLevelFailures("L11")).toBe(2);
 
     const obsAfter = {
@@ -495,5 +501,72 @@ describe("opening-fit dead-end merge guard and oscillation detector", () => {
       },
     ], "L11", 5);
     expect(ranked[0]).toBe("NEGATIVE DEAD END");
+  });
+
+  it("does not classify successful canvas drags with unchanged DOM as negative tactics", () => {
+    const canvasMove = extractTacticSignals({
+      boardFingerprint: "fp_canvas",
+      action: { kind: "slide", pieceId: "blocker", direction: "right", distanceCells: 1 },
+      before: boardBefore,
+      expected: boardAfterOpenExit,
+      outcome: { kind: "visual_transition", visibleChanged: false, boardPixelRatio: 0.025 },
+      dispatched: true,
+    });
+    expect(canvasMove).toHaveLength(0);
+
+    const trueNoOp = extractTacticSignals({
+      boardFingerprint: "fp_noop",
+      action: { kind: "slide", pieceId: "blocker", direction: "right", distanceCells: 1 },
+      before: boardBefore,
+      expected: boardAfterOpenExit,
+      outcome: { kind: "no_meaningful_change", visibleChanged: false, boardPixelRatio: 0 },
+      dispatched: true,
+    });
+    expect(trueNoOp).toHaveLength(1);
+    expect(trueNoOp[0]?.kind).toBe("avoid_dead_action");
+  });
+
+  it("queues DOM-detected deadlock signals once per episode via drainPendingDeadEndSignals", () => {
+    const map = makeOpeningMap();
+    const session = new IntelligenceSession(
+      {
+        map,
+        mapVersion: map.rulesetVersion,
+        sourcePath: "synthetic",
+        scope,
+        knowledge: { revision: 0, lessons: [] },
+        mode: "auto",
+        learn: true,
+        allowSourceMap: true,
+        strategy: "safe",
+        branches: 1,
+      },
+      "source-assisted",
+    );
+    const stateA: BoardState = {
+      observationId: "obs_a",
+      stateId: "obs_a",
+      mapVersion: map.rulesetVersion,
+      levelId: "L11",
+      attempt: 1,
+      phase: "playing",
+      confidence: "inferred",
+      pieces: [{ id: "p0", color: "yellow", cells: [[1, 1]], lock: { status: "none" } }],
+      counters: { pieces: 1 },
+      uncertainties: [],
+      calibration: {
+        observationId: "obs_a",
+        viewportCss: { width: 800, height: 600 },
+        boardRect: { x: 100, y: 100, width: 600, height: 500 },
+      },
+    };
+    const slideRight = { kind: "slide" as const, pieceId: "p0", direction: "right" as const, distanceCells: 1 };
+    session.recordOutcome({ before: stateA, action: slideRight, expected: stateA }, { kind: "visual_transition", visibleChanged: false, boardPixelRatio: 0.02 });
+    session.query({ observationId: "obs_d1", viewportCss: { width: 800, height: 600 }, textSummary: "No Way Out!" } as unknown as Observation);
+    session.query({ observationId: "obs_d2", viewportCss: { width: 800, height: 600 }, textSummary: "No Way Out!" } as unknown as Observation);
+    const drained = session.drainPendingDeadEndSignals();
+    expect(drained).toHaveLength(1);
+    expect(drained[0]?.kind).toBe("dead_end_transition");
+    expect(session.drainPendingDeadEndSignals()).toHaveLength(0);
   });
 });

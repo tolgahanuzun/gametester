@@ -728,7 +728,7 @@ export async function executeRun(input: ExecuteRunInput): Promise<ExecuteRunResu
       intelligence.setTactics(knowledge.listTactics(intelligence.config.scope));
     } catch { learningError=true; }
   }
-  let pendingVision: {record:ActionExperience, afterId:string|null}|null=null;
+  let pendingVision: { record: ActionExperience; afterId: string | null; semantic?: MappedAction["semanticGuard"] } | null = null;
   const persistMapExperience=(record:ActionExperience)=>{
     if (!knowledge||!intelligence) return;
     try { knowledge.record(intelligence.config.scope,record); } catch { learningError=true; }
@@ -737,8 +737,16 @@ export async function executeRun(input: ExecuteRunInput): Promise<ExecuteRunResu
     const pending=pendingVision;
     pendingVision=null;
     if (!pending||!intelligence) return;
-    if (fresh?.observationId===pending.afterId && fresh.levelId===pending.record.before.levelId)
+    if (fresh?.observationId===pending.afterId && fresh.levelId===pending.record.before.levelId) {
       pending.record.after=experienceBoard(intelligence.config.map,fresh);
+      if (pending.semantic && pending.record.dispatched) {
+        const reconciled = intelligence.confirm(pending.semantic, fresh, true);
+        if (reconciled === "passed") {
+          pending.record.guard = "passed";
+          pending.record.outcome = "observed_change";
+        }
+      }
+    }
     persistMapExperience(pending.record);
   };
   let lastMapObservation: string | null = null;
@@ -1323,7 +1331,9 @@ export async function executeRun(input: ExecuteRunInput): Promise<ExecuteRunResu
                 currentObs,
                 expectedPieces,
               );
-              if (scanned) intelligence.acceptVisionBoard(currentObs, scanned);
+              if (scanned && intelligence.acceptVisionBoard(currentObs, scanned)) {
+                finishVisionExperience(intelligence.currentBoard);
+              }
             }
           }
         } catch {
@@ -1339,6 +1349,14 @@ export async function executeRun(input: ExecuteRunInput): Promise<ExecuteRunResu
         if (verified.ok) { stopReason = "goal_completed"; break; }
       }
       const mapAdvisory = intelligence?.query(currentObs);
+      if (intelligence && knowledge && intelligence.config.learn) {
+        for (const sig of intelligence.drainPendingDeadEndSignals()) {
+          try {
+            const saved = knowledge.recordTactic(intelligence.config.scope, runId, sig);
+            intelligence.upsertTactic(saved);
+          } catch { learningError = true; }
+        }
+      }
       if (mapAdvisory) {
         try { saveMapAdvisory(dataDir,runId,mapAdvisory); } catch { learningError=true; }
       }
@@ -1815,7 +1833,7 @@ export async function executeRun(input: ExecuteRunInput): Promise<ExecuteRunResu
             artifactRefs:[beforeObs.screenshotRelPath,afterObs?.screenshotRelPath].filter((x):x is string=>typeof x==="string"),
             inputRevision:intelligence.config.knowledge.revision,
           };
-          if (semantic.before.confidence==="inferred" && dispatched) pendingVision={record,afterId:afterObs?.observationId??null};
+          if (semantic.before.confidence==="inferred" && dispatched) pendingVision={record,afterId:afterObs?.observationId??null,semantic};
           else persistMapExperience(record);
         }
 
@@ -1834,6 +1852,8 @@ export async function executeRun(input: ExecuteRunInput): Promise<ExecuteRunResu
                 before: experienceBoard(intelligence.config.map, semantic.before),
                 expected: experienceBoard(intelligence.config.map, semantic.expected),
                 outcome,
+                dispatched,
+                verified: semantic.before.confidence === "observed" ? mappedGuard === "passed" : undefined,
               });
               for (const sig of signals) {
                 const saved = knowledge.recordTactic(intelligence.config.scope, runId, sig);

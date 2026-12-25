@@ -157,6 +157,7 @@ interface Candidate {
   reason: string;
   actions: SemanticAction[];
   score: number;
+  completeInSimulation?: boolean;
 }
 
 export interface MapAdvisory {
@@ -213,6 +214,8 @@ export class IntelligenceSession {
   private inferredRecentHistory: Array<{ levelId: string; fp: string; actionKey: string; action: SemanticAction; irreversible: boolean }> = [];
   private inferredDeadlockLevel: string | null = null;
   private lastDeadlockObservationId: string | null = null;
+  private deadlockEpisodeActive = false;
+  private pendingDeadEndSignals: TacticSignal[] = [];
   private levelFailureCounts = new Map<string, number>();
   private helperEscalateLevels = new Set<string>();
   private lastPlanStatus: string = "unknown";
@@ -271,6 +274,7 @@ export class IntelligenceSession {
       this.inferredSuppressedActions.clear();
       this.inferredRecentHistory = [];
     }
+    this.deadlockEpisodeActive = false;
     this.inferredNoEffectStreak = 0;
     this.inferredSinceModelCall = 0;
     this.inferredFallbackNeeded = false;
@@ -280,16 +284,25 @@ export class IntelligenceSession {
     this.inferredLoopDetected = false;
   }
 
+  /** Drain dead-end signals produced during `query()` so the runner persists them through one path. */
+  drainPendingDeadEndSignals(): TacticSignal[] {
+    if (!this.pendingDeadEndSignals.length) return [];
+    const out = this.pendingDeadEndSignals;
+    this.pendingDeadEndSignals = [];
+    return out;
+  }
+
   /**
    * Conflict-directed backjumping on deadlock / reset / failure:
-   * finds the last unblocked irreversible move (`merge` or `exit`, falling back
-   * to the last unblocked move) in the current attempt's trajectory, permanently
-   * suppresses it for this level, increments the failure count, and returns a
-   * persistable `dead_end_transition` TacticSignal for LearningStore.
+   * counts DISTINCT deadlock episodes (ignoring repeated frames of the same
+   * open modal until an actual reset/recovery/new progress occurs), finds the
+   * last unblocked `merge` (falling back to non-`exit` moves), records it as
+   * `dead_end_transition`, and queues it once for persistence.
    */
   recordEpisodeFailure(observationId: string, reason: string, explicitLevelId?: string): TacticSignal | null {
-    if (this.lastDeadlockObservationId === observationId) return null;
+    if (this.lastDeadlockObservationId === observationId || this.deadlockEpisodeActive) return null;
     this.lastDeadlockObservationId = observationId;
+    this.deadlockEpisodeActive = true;
     const levelId = explicitLevelId ?? this.activeLevelId ?? this.inferredRecentHistory.at(-1)?.levelId ?? this.lastLevel;
     const levelHistory = levelId
       ? this.inferredRecentHistory.filter((entry) => entry.levelId === levelId)
@@ -345,7 +358,8 @@ export class IntelligenceSession {
   }
 
   private rememberDeadlockFromRecentInferred(observationId: string) {
-    this.recordEpisodeFailure(observationId, "deadlock");
+    const signal = this.recordEpisodeFailure(observationId, "deadlock");
+    if (signal) this.pendingDeadEndSignals.push(signal);
   }
 
   recordModelDecision() {
@@ -382,7 +396,8 @@ export class IntelligenceSession {
     if (this.inferredRecentHistory.length > 24) {
       this.inferredRecentHistory.splice(0, this.inferredRecentHistory.length - 24);
     }
-    const noEffect = outcome.kind === "no_meaningful_change" || !outcome.visibleChanged;
+    const noEffect = outcome.kind === "no_meaningful_change" ||
+      (!outcome.visibleChanged && outcome.kind !== "visual_transition" && !(typeof outcome.boardPixelRatio === "number" && outcome.boardPixelRatio > 0));
     if (noEffect) {
       this.inferredNoEffectStreak++;
       this.inferredSuppressedActions.add(actionKey);
@@ -391,6 +406,7 @@ export class IntelligenceSession {
       }
     } else {
       this.inferredNoEffectStreak = 0;
+      this.deadlockEpisodeActive = false;
     }
     // Oscillation/ping-pong guard: if we keep returning to the same board
     // state without reducing remaining cells, suppress the repeating move and
@@ -468,7 +484,8 @@ export class IntelligenceSession {
         (prevMoves !== undefined && prevMoves >= 2 && movesNow < prevMoves && movesNow <= 1) ||
         (prevPieces !== undefined && piecesNow !== undefined && piecesNow > prevPieces && movesNow === 0);
       if (regressed && this.inferredRecentHistory.some((h) => h.levelId === detectedLevelId && h.action.kind === "merge")) {
-        this.recordEpisodeFailure(observation.observationId, "reset_or_regression", detectedLevelId);
+        const sig = this.recordEpisodeFailure(observation.observationId, "reset_or_regression", detectedLevelId);
+        if (sig) this.pendingDeadEndSignals.push(sig);
       }
       this.lastLevelMoves.set(detectedLevelId, movesNow);
       if (piecesNow !== undefined) this.lastLevelPieces.set(detectedLevelId, piecesNow);
@@ -587,7 +604,13 @@ export class IntelligenceSession {
         before: experienceBoard(map, board),
         expected: experienceBoard(map, expected),
       }) : 0;
-      return [{ id: `${observation.observationId}:${i}`, reason:candidate.reason, actions:candidate.actions, score: lessonScore + tacticScore }];
+      return [{
+        id: `${observation.observationId}:${i}`,
+        reason: candidate.reason,
+        actions: candidate.actions,
+        score: lessonScore + tacticScore,
+        completeInSimulation: result.status === "route_found" && i === 0,
+      }];
     });
     this.candidates = strategy === "creative" ? original : [...original].sort((a,b)=>b.score-a.score);
     if (original[0] && this.candidates[0]?.id !== original[0].id) this.counters.learnedReorders++;
@@ -607,15 +630,6 @@ export class IntelligenceSession {
     const board = this.board;
     if (!board || board.observationId !== observation.observationId) return null;
     if (board.confidence === "inferred" && this.inferredFallbackNeeded && typeof candidateId !== "string") return null;
-    if (board.confidence === "inferred" && typeof candidateId !== "string") {
-      const failures = this.getLevelFailures(board.levelId);
-      // Attempt-aware escalation ladder:
-      // 0 failures -> auto-pilot
-      // 1+ failures -> allow auto-pilot ONLY when planBoard proves a complete
-      //                clear (`route_found`) avoiding all blocked dead ends;
-      //                otherwise yield to primary LLM (with helper escalation at 2+).
-      if (failures >= 1 && this.lastPlanStatus !== "route_found") return null;
-    }
     let current = this.queue[0];
     let picked: Candidate | undefined;
     if (!current) {
@@ -624,6 +638,13 @@ export class IntelligenceSession {
       current = picked?.actions[0];
     }
     if (!current) return null;
+    if (board.confidence === "inferred" && typeof candidateId !== "string") {
+      const failures = this.getLevelFailures(board.levelId);
+      // Gate the ACTUAL selected candidate, not the planner's overall status:
+      // if the winning route was suppressed/filtered and only a partial fallback
+      // remains, do NOT auto-execute it after a failure.
+      if (failures >= 1 && picked?.completeInSimulation !== true) return null;
+    }
     const { map } = this.config;
     const level = map.levels.find((v)=>v.id===board.levelId);
     const calibration = board.calibration ?? (level ? resolveCalibration(level,observation) : null);

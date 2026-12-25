@@ -52,11 +52,21 @@ export function extractTacticSignals(input: {
   action: ExperienceIntent;
   before: ExperienceBoard;
   expected: ExperienceBoard | null;
-  outcome: { kind: string; visibleChanged: boolean };
+  outcome: { kind: string; visibleChanged: boolean; boardPixelRatio?: number | null };
+  dispatched?: boolean;
+  verified?: boolean;
 }): TacticSignal[] {
-  const { boardFingerprint, action, before, expected, outcome } = input;
+  const { boardFingerprint, action, before, expected, outcome, dispatched = true, verified } = input;
   const signals: TacticSignal[] = [];
-  const noEffect = outcome.kind === "no_meaningful_change" || !outcome.visibleChanged;
+  if (!dispatched) return signals;
+  const boardMoved =
+    outcome.kind === "observed_change" ||
+    outcome.kind === "visual_transition" ||
+    (typeof outcome.boardPixelRatio === "number" && outcome.boardPixelRatio > 0);
+  // Unchanged DOM alone is NOT proof of failure on a canvas game when board pixels moved.
+  const noEffect =
+    outcome.kind === "no_meaningful_change" ||
+    (!outcome.visibleChanged && !boardMoved);
 
   if (noEffect) {
     const actionJson = JSON.stringify(action);
@@ -78,7 +88,9 @@ export function extractTacticSignals(input: {
     return signals;
   }
 
-  if (outcome.kind !== "observed_change") return signals;
+  if (outcome.kind !== "observed_change" && verified !== true) return signals;
+  // Require verified transitions for cross-level positive learning when verification status is supplied.
+  if (verified === false) return signals;
 
   const piece = pieceAt(before, action.pieceId);
   if (action.kind === "exit" && piece) {

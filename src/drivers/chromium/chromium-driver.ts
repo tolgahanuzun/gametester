@@ -246,11 +246,11 @@ export class ChromiumDriver implements BrowserDriver {
     }
   }
 
-  /** Capture the current viewport as a lossless PNG buffer for pixel-based board scanning. */
+  /** Capture the current viewport as a lossless PNG buffer in CSS-pixel geometry. */
   async capturePng(): Promise<Buffer | null> {
     if (!this.page) return null;
     try {
-      return await this.page.screenshot({ type: "png", timeout: 2000 });
+      return await this.page.screenshot({ type: "png", scale: "css", timeout: 2000 });
     } catch {
       return null;
     }
