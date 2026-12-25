@@ -51,6 +51,7 @@ const NON_PASS_STOP_REASONS: ReadonlySet<StopReason> = new Set([
   "exploration_completed",
   "cost_limit",
   "replay_diverged",
+  "restore_mismatch",
 ]);
 
 /**

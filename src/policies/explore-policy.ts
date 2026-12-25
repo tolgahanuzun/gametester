@@ -246,6 +246,8 @@ export class ExplorePolicy implements PlayPolicy {
       gameGuide: ctx.gameGuide,
       extraInstruction: ctx.extraInstruction,
       recoveryReason: reason,
+      branchStrategy:ctx.branchStrategy,
+      ...(escalate ? {} : { mapAdvisory: ctx.mapAdvisory }),
       ...(escalate ? { advisoryOnly: true } : {
         helperAdvice: ctx.observation.visualHash !== null && this.helperAdvice?.hash === ctx.observation.visualHash
           ? this.helperAdvice?.text : undefined,
@@ -297,6 +299,19 @@ export class ExplorePolicy implements PlayPolicy {
       ctx.memory.progressHypothesis = { observationId: ctx.observation.observationId, text: progress.slice(0, 400) };
     }
 
+    // Candidate IDs are accepted only from the exact current query. A
+    // self-reported confidence is not a substitute for a browser guard.
+    if (!invalidOutput && decision.mapCandidateId &&
+        ctx.mapAdvisory?.candidates.some((candidate) => candidate.id === decision.mapCandidateId)) {
+      return {
+        plan: [], source: "explore", mapCandidateId: decision.mapCandidateId,
+        modelUsage: usage, modelRole:"primary", decisionOutcome:"action",
+        ...(baseFindings.length ? { findings: baseFindings } : {}),
+      };
+    }
+
+    const visionBoard = !invalidOutput && !visualUnavailable && ctx.mapAdvisory?.vision
+      ? decision.boardObservation : undefined;
     const plan: PlannedAction[] = [];
     const rejected: string[] = [];
     for (const item of decision.plan.slice(0, this.maxPlanActions)) {
@@ -360,6 +375,10 @@ export class ExplorePolicy implements PlayPolicy {
       this.recentReason = undefined;
     }
     const attribution = { modelRole: "primary" as const, decisionOutcome };
+    if (visionBoard && plan.length===0 && !decision.done) {
+      return { plan:[{spec:{kind:"wait",durationMs:250},description:"No executable model or inferred-map action"}],
+        source:"explore",boardObservation:visionBoard,modelUsage:usage,...attribution };
+    }
     if (plan.length === 0 && (!decision.done || recoveryHint)) {
       // Low-confidence wait fallbacks are not trustworthy enough to surface findings.
       const findings = lowConfidence ? baseFindings : [...baseFindings, ...proposedFindings];

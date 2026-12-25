@@ -531,7 +531,7 @@ export const JS_VIEWS = `  var scalePreset = ${scalePreset.toString()};
     e.preventDefault();
     var body = plannerBody(), saved = plan.saved;
     if (!body) return;
-    var matchesSaved = saved && ['scenarioId', 'profileIds', 'presetId', 'goal', 'extraInstruction', 'durationMinutes', 'buildVersion'].every(function (key) {
+    var matchesSaved = saved && ['scenarioId', 'profileIds', 'presetId', 'goal', 'extraInstruction', 'durationMinutes', 'buildVersion', 'intelligence'].every(function (key) {
       return JSON.stringify(body[key]) === JSON.stringify(saved.config[key]);
     });
     startRun(body, matchesSaved ? saved : null);

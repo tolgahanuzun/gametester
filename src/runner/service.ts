@@ -1,3 +1,9 @@
+import { readMapAdvisory } from "../intelligence/latest.js";
+import { readCheckpoint } from "../intelligence/checkpoint.js";
+import type { GameMap } from "../intelligence/map/index.js";
+import { readGameMap, saveGameMap } from "../intelligence/registry.js";
+import { IntelligenceOptionsSchema, type IntelligenceOptions, type FrozenIntelligence } from "../intelligence/runtime.js";
+import { LearningStore, inspectVisionCandidates } from "../intelligence/learning/index.js";
 import { scalePreset } from "../contracts/playtime.js";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -69,6 +75,7 @@ export interface StartRunInput {
   goal?: string;
   extraInstruction?: string;
   durationMinutes?: number;
+  intelligence?: IntelligenceOptions;
   projectId?: string;
   manifestPath?: string;
   scenarioId: string;
@@ -139,6 +146,12 @@ function stableStringify(value: unknown): string {
     .sort()
     .map((k) => `${JSON.stringify(k)}:${stableStringify(obj[k])}`)
     .join(",")}}`;
+}
+
+function mapIsObservedOnly(map:GameMap):boolean {
+  return map.levels.every((level)=>level.provenance?.kind==="observed" && level.gates.every((gate)=>gate.provenance?.kind==="observed"))
+    && map.rules.every((rule)=>rule.provenance?.kind==="observed")
+    && map.visualLexicon.every((entry)=>entry.provenance?.kind==="observed");
 }
 
 export function defaultDataDir(): string {
@@ -437,6 +450,105 @@ export class PlaytestService {
     return { run: result.runs[0]!, batchId: result.batchId, created: result.created };
   }
 
+  private mapTarget(projectId: string, scenarioId: string, buildVersion?: number) {
+    const { parsed, baseDir } = this.resolveManifestForStart({ projectId, scenarioId });
+    const scenario = parsed.scenarios.get(scenarioId);
+    if (!scenario) throw new UnknownTargetError(`Unknown scenario: ${scenarioId}`);
+    const target = parsed.targets.get(scenario.targetId)!;
+    let digest: string | null = null;
+    if (target.type === "static-dir") {
+      const selected = buildVersion === undefined ? undefined : this.listBuilds(projectId).find((b)=>b.version===buildVersion);
+      if (buildVersion !== undefined && (!selected || target.id !== parsed.manifest.targets[0]?.id)) {
+        throw new InvalidInputError("Build version is not available for this target");
+      }
+      digest = computeBuildManifest(path.resolve(baseDir, selected?.dir ?? target.dir)).digest;
+      if (selected && digest !== selected.digest) throw new ConflictError("Selected build content has changed");
+    } else if (buildVersion !== undefined) throw new InvalidInputError("URL targets have no versioned static build");
+    return { target, digest, scenario };
+  }
+
+  importGameMap(projectId: string, scenarioId: string, value: unknown, buildVersion?: number) {
+    const { target,digest } = this.mapTarget(projectId, scenarioId, buildVersion);
+    const { map, mapVersion } = saveGameMap(this.dataDir, projectId, target.id, digest, value);
+    return { projectId, targetId: target.id, buildDigest:digest, mapVersion, gameId:map.gameId, levels:map.levels.length };
+  }
+
+  getGameMap(projectId: string, scenarioId: string, buildVersion?: number) {
+    const { target,digest,scenario } = this.mapTarget(projectId, scenarioId, buildVersion);
+    const version = readGameMap(this.dataDir,projectId,target.id,digest);
+    if (!version) return null;
+    const learning = new LearningStore(this.dataDir);
+    try {
+      const scope = { projectId,buildDigest:digest??"unversioned-url",mapVersion:version.mapVersion };
+      const snapshot = learning.getSnapshot(scope);
+      return { projectId,targetId:target.id,buildDigest:digest,mapVersion:version.mapVersion, gameId:version.map.gameId, levels:version.map.levels.length,
+        revision:snapshot.revision, lessonCount:snapshot.lessons.length,
+        requiresSourceMapOptIn:scenario.observationMode==="visual-only"&&!mapIsObservedOnly(version.map) };
+    } finally { learning.close(); }
+  }
+
+  inspectKnowledge(projectId:string,scenarioId:string,buildVersion?:number, revision?:number) {
+    const {target,digest}=this.mapTarget(projectId,scenarioId,buildVersion);
+    const source=readGameMap(this.dataDir,projectId,target.id,digest);
+    if (!source) return null;
+    const learning=new LearningStore(this.dataDir);
+    try {
+      const scope={projectId,buildDigest:digest??"unversioned-url",mapVersion:source.mapVersion};
+      return {snapshot:learning.getSnapshot(scope,revision),revisions:learning.listRevisions(scope)};
+    } finally {learning.close();}
+  }
+
+  activateKnowledge(projectId:string,scenarioId:string,revision:number,buildVersion?:number) {
+    const {target,digest}=this.mapTarget(projectId,scenarioId,buildVersion);
+    const source=readGameMap(this.dataDir,projectId,target.id,digest);
+    if (!source) throw new InvalidInputError("No active game map");
+    if (!Number.isSafeInteger(revision)||revision<0) throw new InvalidInputError("Invalid knowledge revision");
+    const learning=new LearningStore(this.dataDir);
+    try { return learning.activateRevision({projectId,buildDigest:digest??"unversioned-url",mapVersion:source.mapVersion},revision); }
+    finally {learning.close();}
+  }
+
+  getIntelligenceBatch(batchId:string) {
+    const batch=this.store.listRunsByBatch(batchId).flatMap((run)=>{
+      const snapshot=this.store.getRunSnapshot(run.runId);
+      if (!snapshot?.intelligence) return [];
+      return [{runId:run.runId,state:run.state,verdict:run.verdict,stopReason:run.stopReason,goalVerification:run.goalVerification,
+        actionsCount:run.actionsCount,modelCallsCount:run.modelCallsCount,elapsedWallMs:run.elapsedWallMs,finishedAt:run.finishedAt,
+        strategy:snapshot.intelligence.strategy,restoredFrom:snapshot.intelligence.checkpoint?.sourceRunId??null,
+        nextCheckpointAvailable:Boolean(readCheckpoint(this.dataDir,run.runId,snapshot,snapshot.intelligence))}];
+    });
+    const winner=batch.filter((r)=>r.state==="completed" && r.goalVerification==="verified_pass" && r.actionsCount>0)
+      .sort((a,b)=>(a.finishedAt??"").localeCompare(b.finishedAt??"") || a.runId.localeCompare(b.runId))[0]??null;
+    return { batchId,branches:batch,winner };
+  }
+
+  cancelIntelligenceBatch(batchId:string) {
+    const {branches}=this.getIntelligenceBatch(batchId);
+    if (!branches.length) throw new InvalidInputError("Unknown Learning Engine batch");
+    return branches.map((branch)=>this.cancelRun(branch.runId));
+  }
+
+  queryRunMap(runId:string,observationId:string) {
+    this.getRun(runId);
+    if (!/^obs_\d+$/.test(observationId)) throw new InvalidInputError("Invalid observation id");
+    const snapshot=this.store.getRunSnapshot(runId);
+    if (!snapshot?.intelligence) return null;
+    return readMapAdvisory(this.dataDir,runId,observationId,snapshot.intelligence.mapVersion);
+  }
+
+  getLearningReport(runId: string, includeEvidence=false) {
+    const run = this.getRun(runId);
+    const engine = this.store.getRunSnapshot(run.runId)?.intelligence;
+    if (!engine) return null;
+    const learning = new LearningStore(this.dataDir);
+    try {
+      const report=learning.getReport(engine.scope,runId,runId);
+      if (!includeEvidence || !report) return report;
+      const records=learning.getExperiences(engine.scope,runId,runId);
+      return {...report,records,unverifiedVisionCandidates:inspectVisionCandidates(records)};
+    } finally { learning.close(); }
+  }
+
   startRunBatch(
     input: StartRunInput,
     opts: {
@@ -460,8 +572,8 @@ export class PlaytestService {
     if (input.goal !== undefined && (typeof input.goal !== "string" || !input.goal.trim() || input.goal.length > 16_000)) {
       throw new InvalidInputError("Goal must contain 1 to 16000 characters");
     }
-    const scenario = original && input.goal !== undefined ? { ...original, goal: input.goal } : original;
-    if (!scenario) throw new UnknownTargetError(`Unknown scenario: ${input.scenarioId}`);
+    if (!original) throw new UnknownTargetError(`Unknown scenario: ${input.scenarioId}`);
+    let scenario = input.goal !== undefined ? { ...original, goal: input.goal } : original;
     const configuredTarget = parsed.targets.get(scenario.targetId);
     if (!configuredTarget) throw new UnknownTargetError(`Unknown target: ${scenario.targetId}`);
     const builds = this.listBuilds(manifest.projectId);
@@ -589,6 +701,43 @@ export class PlaytestService {
     if (input.buildVersion !== undefined && buildDigest !== selectedBuild?.digest) {
       throw new ConflictError("Selected build content has changed; import it as a new build");
     }
+    const engineOptions = input.intelligence === undefined ? null : IntelligenceOptionsSchema.safeParse(input.intelligence);
+    if (engineOptions && !engineOptions.success) throw new InvalidInputError(engineOptions.error.message);
+    const settings = engineOptions?.data;
+    if (settings && input.resumeFromRunId) throw new InvalidInputError("Use a map-free legacy resume or the Learning Engine checkpoint, not both");
+    if (settings && scenario.mode !== "explore") throw new InvalidInputError("A game map is only used in exploratory runs");
+    const source = settings ? readGameMap(this.dataDir, manifest.projectId, target.id, buildDigest) : null;
+    const visualMap = source && mapIsObservedOnly(source.map);
+    // Existing visual-only QA remains black-box. Source-confirmed/user secret
+    // layouts need scenario permission or an explicit map-only opt-in. Do
+    // not switch the scenario observationMode; that would also reveal probes
+    // and cached source analysis outside the scope of the checkbox.
+    const usableSource = source && (scenario.observationMode !== "visual-only" || visualMap || settings?.allowSourceMap) ? source : null;
+    let intelligence: FrozenIntelligence | undefined;
+    if (settings && usableSource) {
+      const scope = { projectId:manifest.projectId, buildDigest:buildDigest??"unversioned-url",mapVersion:usableSource.mapVersion };
+      const learning = new LearningStore(this.dataDir);
+      try {
+        intelligence = {...usableSource, scope, knowledge:learning.getSnapshot(scope), mode:settings.mode,
+          learn:settings.learn && buildDigest !== null, levelGoal:settings.levelGoal,allowSourceMap:settings.allowSourceMap,strategy:"safe",branches:settings.branches};
+      } finally { learning.close(); }
+    }
+    if (settings?.levelGoal) {
+      const complete=intelligence?.map.visibleDom?.completeSelector;
+      if (target.type!=="static-dir" || !complete || learningClock) {
+        throw new InvalidInputError("A one-level race requires a static build and a map with a visible board and completion marker in real-time mode");
+      }
+      scenario={...scenario,goal:"Complete the current mapped level and stop at its visible completion marker.",
+        terminalPostcondition:{type:"selectorVisible",selector:complete}};
+    }
+    const branchCount=settings?.branches ?? 1;
+    if (branchCount>1 && (!scenario.terminalPostcondition||scenario.terminalPostcondition.type==="pixelChanged")) {
+      throw new InvalidInputError("Parallel races need an independent scenario verifier. Use the one-level option for an eligible visible-board map.");
+    }
+    if ((branchCount>1||settings?.checkpointRunId) && (target.type!=="static-dir" || !intelligence?.map.visibleDom || profiles.length!==1 || learningClock)) {
+      throw new InvalidInputError("Checkpoint branches require one device profile, a visible-board map for a local static build, and real-time mode");
+    }
+    if (settings?.checkpointRunId && !intelligence?.map.checkpoint) throw new InvalidInputError("This map has no explicit save checkpoint capability");
     const createdAt = new Date().toISOString();
     // Freeze the effective model/provider/pricing/consent selection once, at
     // enqueue time. Later Agent Studio edits must not change queued runs.
@@ -627,7 +776,9 @@ export class PlaytestService {
         analysisCacheKey = previousSnapshot.analysisCacheKey ?? null;
       }
     }
-    const perProfile = profiles.map((profile) => {
+    const perProfile = profiles.flatMap((profile)=>Array.from({length:branchCount},(_,i)=>({profile,index:i}))).map(({profile,index}) => {
+      const branchEngine:FrozenIntelligence|undefined=intelligence?{...intelligence,
+        strategy:index===2?"learned":index===1?"creative":"safe"}:undefined;
       const snapshot: RunSnapshot = {
         version: 1,
         projectId: manifest.projectId,
@@ -653,8 +804,18 @@ export class PlaytestService {
         gameGuide,
         extraInstruction,
         analysisCacheKey,
+        ...(branchEngine ? { intelligence:branchEngine } : {}),
         createdAt,
       };
+      if (settings?.checkpointRunId && branchEngine) {
+        const prior=this.getRun(settings.checkpointRunId);
+        if (prior.state!=="completed" || prior.goalVerification!=="verified_pass" || prior.actionsCount===0) {
+          throw new InvalidInputError("Only a verified completing run with dispatched gameplay may be checkpointed");
+        }
+        const checkpoint=readCheckpoint(this.dataDir,prior.runId,snapshot,branchEngine);
+        if (!checkpoint) throw new InvalidInputError("No compatible private checkpoint for this build, scenario, or device");
+        branchEngine.checkpoint=checkpoint;
+      }
       const payload = {
         projectId: manifest.projectId,
         targetId: target.id,
@@ -684,6 +845,9 @@ export class PlaytestService {
         gameGuide,
         extraInstruction,
         analysisCacheKey,
+        ...(branchEngine ? {intelligence:{mode:branchEngine.mode, revision:branchEngine.knowledge.revision,
+          mapVersion:branchEngine.mapVersion,strategy:branchEngine.strategy,learn:branchEngine.learn,levelGoal:branchEngine.levelGoal===true,allowSourceMap:branchEngine.allowSourceMap===true,
+          checkpoint:branchEngine.checkpoint?.digest??null}} : {}),
       };
       return { profileId: profile.id, snapshot, payload };
     });
@@ -705,6 +869,7 @@ export class PlaytestService {
       runs: perProfile.map((entry) => ({
         profileId: entry.profileId,
         snapshotJson: JSON.stringify(entry.snapshot),
+        isolatedBranch:branchCount>1,
       })),
     });
     return { runs, batchId: batch.batchId, created };
@@ -1202,7 +1367,7 @@ export class PlaytestService {
           : null;
         rec.result = {
           dispatched: ev["dispatched"] === true,
-          error: typeof ev["error"] === "string" ? ev["error"] : null,
+          error: ev["mapGuard"] === "failed" || ev["mapGuard"] === "unverified" ? "map_guard_unverified" : typeof ev["error"] === "string" ? ev["error"] : null,
           postcondition: post && typeof post.ok === "boolean"
             ? { ok: post.ok, detail: typeof post.detail === "string" ? post.detail : "" }
             : null,
@@ -1314,6 +1479,7 @@ export class PlaytestService {
     if (input.config.extraInstruction !== undefined && (typeof input.config.extraInstruction !== "string" || input.config.extraInstruction.length > 4000)) {
       throw new InvalidInputError("Extra test instructions must be at most 4000 characters.");
     }
+    if (input.config.intelligence!==undefined) IntelligenceOptionsSchema.parse(input.config.intelligence);
     return this.store.saveTestPlan(input);
   }
 
@@ -1340,6 +1506,7 @@ export class PlaytestService {
       extraInstruction?: string;
       durationMinutes?: number;
       buildVersion?: number;
+      intelligence?: IntelligenceOptions;
     };
     if (!cfg.scenarioId || typeof cfg.scenarioId !== "string") {
       throw new InvalidInputError(`Test plan ${planId} is missing config.scenarioId`);
@@ -1354,6 +1521,7 @@ export class PlaytestService {
         extraInstruction: typeof cfg.extraInstruction === "string" ? cfg.extraInstruction : undefined,
         durationMinutes: typeof cfg.durationMinutes === "number" ? cfg.durationMinutes : undefined,
         buildVersion: cfg.buildVersion,
+        intelligence:cfg.intelligence,
         idempotencyKey: opts.idempotencyKey,
       },
       { requireLiveWorker: opts.requireLiveWorker, guidedStart: opts.guidedStart, testPlan: { name: plan.name, version: plan.version } },
@@ -1386,6 +1554,18 @@ export class PlaytestService {
     // now-mutable Studio config or credentials: preserve the failed batch's
     // frozen model/credential-identity lineage (resume/rerun safety parity).
     const firstSnapshot = this.store.getRunSnapshot(first.runId);
+    if (firstSnapshot?.intelligence) {
+      const snapshots=toRerun.map((run)=>this.store.getRunSnapshot(run.runId));
+      if (snapshots.some((snapshot)=>!snapshot?.intelligence)) throw new ConflictError("Learning batch snapshot is missing");
+      const retry=this.store.createBatchAndRuns({
+        projectId:first.projectId,targetId:first.targetId,scenarioId:first.scenarioId,presetId:first.presetId,mode:first.mode,
+        idempotencyKey:null,payloadHash:sha256Buffer(JSON.stringify(toRerun.map((run)=>run.runId))),
+        runs:snapshots.map((snapshot)=>({profileId:snapshot!.profile.id,isolatedBranch:(snapshot!.intelligence?.branches??1)>1,
+          snapshotJson:JSON.stringify({...snapshot!,createdAt:new Date().toISOString()})})),
+      });
+      return {sourceBatchId:batchId,newBatchId:retry.batch.batchId,rerunCount:retry.runs.length,
+        skippedPassedCount:summary.passed,runs:retry.runs};
+    }
     const result = this.startRunBatch(
       {
         projectId: first.projectId,

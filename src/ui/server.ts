@@ -1,3 +1,4 @@
+import { IntelligenceOptionsSchema } from "../intelligence/runtime.js";
 import { ChromiumDriver } from "../drivers/chromium/chromium-driver.js";
 import { resolveTarget } from "../target/resolver.js";
 import { computeBuildManifest } from "../target/static-server.js";
@@ -877,6 +878,7 @@ const StartRunBody = z
     presetId: z.string().min(1).optional(),
     buildVersion: z.number().int().positive().optional(),
     idempotencyKey: z.string().min(1).max(128).optional(),
+    intelligence:IntelligenceOptionsSchema.optional(),
   })
   .strict();
 
@@ -888,6 +890,8 @@ function runBuildInfo(service: PlaytestService, runId: string) {
     buildLabel: snapshot?.buildLabel ?? null,
     testPlan: snapshot?.testPlan ?? null,
     clockMode: snapshot?.preset.pauseGameClockDuringDecision ? "learning-paused" : "real-time",
+    ...(snapshot?.intelligence ? {learningEngine:{strategy:snapshot.intelligence.strategy,
+      revision:snapshot.intelligence.knowledge.revision,mapVersion:snapshot.intelligence.mapVersion}} : {}),
   };
 }
 
@@ -983,8 +987,8 @@ async function readBody(req: http.IncomingMessage, limit: number, kind: string):
   return promise;
 }
 
-async function readJsonBody(req: http.IncomingMessage): Promise<unknown> {
-  const buf = await readBody(req, MAX_BODY_BYTES, "JSON");
+async function readJsonBody(req: http.IncomingMessage,limit=MAX_BODY_BYTES): Promise<unknown> {
+  const buf = await readBody(req, limit, "JSON");
   if (buf.byteLength === 0) throw new UiHttpError(400, "invalid_input", "JSON body required");
   try {
     return JSON.parse(buf.toString("utf-8")) as unknown;
@@ -1474,13 +1478,34 @@ export async function startUiServer(options: UiServerOptions = {}): Promise<UiSe
         }
       }
 
+      if (segments[1]==="projects" && segments[2] && segments[3]==="mapping" && segments[4] && segments.length===5) {
+        const project=segments[2],scenario=segments[4];
+        const version=url.searchParams.has("buildVersion") ? z.coerce.number().int().positive().parse(url.searchParams.get("buildVersion")) : undefined;
+        if (method==="GET") {sendJson(res,200,{map:service.getGameMap(project,scenario,version)});return;}
+        if (method==="POST") {sendJson(res,201,service.importGameMap(project,scenario,await readJsonBody(req,16*1024*1024),version));return;}
+      }
+      if (segments[1]==="runs" && segments[2] && segments.length===4 && method==="GET") {
+        if (segments[3]==="learning") {sendJson(res,200,{learning:service.getLearningReport(segments[2],url.searchParams.get("evidence")==="1")});return;}
+        if (segments[3]==="map-query") {
+          const observationId=z.string().min(1).parse(url.searchParams.get("observationId"));
+          sendJson(res,200,{advisory:service.queryRunMap(segments[2],observationId)});return;
+        }
+      }
+      if (segments[1]==="batches" && segments[2] && segments[3]==="learning" && segments.length===4) {
+        if (method==="GET") {sendJson(res,200,service.getIntelligenceBatch(segments[2]));return;}
+        if (method==="DELETE") {sendJson(res,200,{runs:service.cancelIntelligenceBatch(segments[2])});return;}
+      }
+
       // /api/batches..., /api/projects/:id/plans, /api/plans/:id/run, /api/projects/:id/coverage
       if (segments[1] === "batches" && segments[2]) {
         const batchId = segments[2];
         if (segments.length === 3 && method === "GET") {
           const summary = service.getBatchSummary(batchId);
+          const learningBatch=summary.runs.some(run=>service.store.getRunSnapshot(run.runId)?.intelligence)
+            ? service.getIntelligenceBatch(batchId) : null;
           sendJson(res, 200, {
             ...summary,
+            ...(learningBatch ? {learningBatch} : {}),
             runs: summary.runs.map((run) => ({ ...run, ...runBuildInfo(service, run.runId) })),
           });
           return;
@@ -1601,6 +1626,7 @@ export async function startUiServer(options: UiServerOptions = {}): Promise<UiSe
               presetId: body.presetId,
               buildVersion: body.buildVersion,
               idempotencyKey: body.idempotencyKey ?? null,
+              intelligence:body.intelligence,
             }, { guidedStart: true });
             sendJson(res, result.created ? 201 : 200, {
               run: result.runs[0],

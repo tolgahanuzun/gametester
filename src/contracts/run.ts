@@ -32,6 +32,7 @@ export const STOP_REASONS = [
   "target_unreachable",
   "stuck_limit",
   "replay_diverged",
+  "restore_mismatch",
 ] as const;
 export const StopReasonSchema = z.enum(STOP_REASONS);
 export type StopReason = z.infer<typeof StopReasonSchema>;

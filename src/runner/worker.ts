@@ -1,3 +1,4 @@
+import { LearningStore } from "../intelligence/learning/index.js";
 import crypto from "node:crypto";
 import { isTerminalState, type Run } from "../contracts/run.js";
 import { executeRun } from "./executor.js";
@@ -58,6 +59,8 @@ function sleep(ms: number): Promise<void> {
  */
 export function startWorker(options: WorkerOptions = {}): WorkerHandle {
   const service = new PlaytestService({ dataDir: options.dataDir });
+  let learning: LearningStore | undefined;
+  let lastLearningPoll = 0;
   const store = service.store;
   const workerId =
     options.workerId ?? `wrk_${process.pid}_${crypto.randomBytes(4).toString("hex")}`;
@@ -173,6 +176,31 @@ export function startWorker(options: WorkerOptions = {}): WorkerHandle {
           lastRecover = now;
         }
 
+        if (!stopping && (Date.now()-lastLearningPoll >= 500 || options.once)) {
+          lastLearningPoll = Date.now();
+          try {
+            // Main DB records pending at enqueue. A crash between publishing
+            // terminal status and queuing the job in the private learning DB
+            // therefore leaves an idempotent repair for the next worker.
+            const orphan=store.nextUnqueuedLearning();
+            if (orphan && isTerminalState(orphan.state)) {
+              const snapshot=store.getRunSnapshot(orphan.runId);
+              if (snapshot?.intelligence?.learn) {
+                const engine=snapshot.intelligence;
+                learning??=new LearningStore(service.dataDir);
+                learning.queue(engine.scope,{runId:orphan.runId,branchId:orphan.runId,state:orphan.state as "completed"|"blocked"|"failed"|"cancelled"|"interrupted",
+                  goalVerification:orphan.goalVerification??null,inputRevision:engine.knowledge.revision,
+                  sourceMode:snapshot.scenario.observationMode==="visual-only"&&!engine.allowSourceMap?"visual-only":"source-assisted"});
+              }
+              store.markLearningQueued(orphan.runId);
+            }
+            learning ??= new LearningStore(service.dataDir);
+            learning.processNext();
+          } catch (err) {
+            log(`learning job: ${err instanceof Error ? err.message : String(err)}`);
+          }
+        }
+
         let claimedAny = false;
         while (!stopping && active.size < concurrency) {
           let run;
@@ -229,6 +257,7 @@ export function startWorker(options: WorkerOptions = {}): WorkerHandle {
       } catch {
         /* ignore */
       }
+      learning?.close();
       service.close();
     }
   })();

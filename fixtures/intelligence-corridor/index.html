@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Synthetic corridor QA puzzle</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #181e33; color: white; font: 18px system-ui; }
+  body { touch-action: none; user-select: none; }
+  h1 { position: absolute; top: 9vh; width: 100%; margin: 0; text-align: center; }
+  #board { position: absolute; left: 14vw; top: 32vh; width: 72vw; height: 30vh; }
+  .floor, .piece { position: absolute; box-sizing: border-box; }
+  .floor { border: 1px solid #596478; background: #303b4f; pointer-events: none; }
+  .piece { border: 2px solid white; display: grid; place-items: center; font-size: 13px; font-weight: bold; }
+  .piece[hidden] { display: none; }
+  .blue { background: rgb(20, 89, 210); }
+  .red { background: rgb(190, 33, 50); }
+  .gate { position: absolute; top: 42vh; height: 10vh; display: grid; place-items: center; pointer-events: none; }
+  #status, #finished, #win { position: absolute; top: 70vh; margin: 0; width: 100%; text-align: center; }
+  #win { top: 76vh; }
+  #obscurer { position: absolute; inset: 31vh 13vw 37vh; background: #4a4e69; }
+</style>
+</head>
+<body data-reject-exit="false" data-hide-piece="false" data-obscure-board="false">
+<h1 id="level"></h1>
+<div id="board"></div>
+<div id="gate-blue" class="gate blue">B</div>
+<div id="gate-red" class="gate red">R</div>
+<p id="status" aria-live="polite">Clear both exits</p>
+<p id="finished" hidden>Level complete</p>
+<p id="win" hidden>Independently verified: both exits cleared</p>
+<div id="obscurer" hidden>Pause overlay</div>
+<script>
+(() => {
+  const board = document.querySelector('#board');
+  const mobile = matchMedia('(max-width: 599px)').matches;
+  const rejectExit = document.body.dataset.rejectExit === 'true';
+  const hidePiece = document.body.dataset.hidePiece === 'true';
+  document.querySelector('#obscurer').hidden = document.body.dataset.obscureBoard !== 'true';
+  const side = (column) => mobile ? 5 - column : column;
+  const redParkingColumn = side(3);
+  const pieces = new Map([
+    ['blue', { row: 1, col: side(1) }],
+    ['red', { row: 1, col: side(3) }],
+  ]);
+  const blueOutside = mobile ? -1 : 6;
+  const redOutside = mobile ? 6 : -1;
+  document.querySelector('#level').textContent = mobile ? 'mirror' : 'corridor';
+  document.querySelector('#gate-blue').style.cssText = mobile ? 'left:2vw;width:12vw' : 'right:2vw;width:12vw';
+  document.querySelector('#gate-red').style.cssText = mobile ? 'right:2vw;width:12vw' : 'left:2vw;width:12vw';
+  let grabbed = null;
+  function setPosition(node, row, col, inset = 0) {
+    node.style.top = `calc(${row * 100 / 3}% + ${inset}px)`;
+    node.style.left = `calc(${col * 100 / 6}% + ${inset}px)`;
+    node.style.width = `calc(${100 / 6}% - ${inset * 2}px)`;
+    node.style.height = `calc(${100 / 3}% - ${inset * 2}px)`;
+  }
+  for (const [row, col] of [[0, redParkingColumn], ...Array.from({ length: 6 }, (_, column) => [1, column])]) {
+    const node = document.createElement('span');
+    node.className = 'floor';
+    setPosition(node, row, col);
+    board.append(node);
+  }
+  function paintPieces() {
+    board.querySelectorAll('.piece').forEach((node) => node.remove());
+    for (const [name, { row, col }] of pieces) {
+      const node = document.createElement('div');
+      node.className = `piece ${name}`;
+      node.setAttribute('data-piece', name);
+      node.textContent = name === 'blue' ? 'B' : 'R';
+      setPosition(node, row, col, 3);
+      board.append(node);
+    }
+  }
+  paintPieces();
+  board.addEventListener('pointerdown', (event) => {
+    const name = event.target.closest('.piece')?.getAttribute('data-piece');
+    if (name && pieces.has(name)) {
+      grabbed = name;
+      board.setPointerCapture(event.pointerId);
+    }
+  });
+  board.addEventListener('pointercancel', () => { grabbed = null; });
+  board.addEventListener('pointerup', (event) => {
+    const name = grabbed;
+    grabbed = null;
+    if (!name || !pieces.has(name)) return;
+    const current = pieces.get(name);
+    const rect = board.getBoundingClientRect();
+    const row = Math.floor((event.clientY - rect.top) * 3 / rect.height);
+    const col = Math.floor((event.clientX - rect.left) * 6 / rect.width);
+    const occupied = Array.from(pieces).some(([key, p]) => key !== name && p.row === row && p.col === col);
+    const legalParking = name === 'red' && col === redParkingColumn && current.col === col &&
+      ((current.row === 1 && row === 0) || (current.row === 0 && row === 1)) && !occupied;
+    if (legalParking) {
+      pieces.set(name, { row, col });
+      paintPieces();
+      return;
+    }
+    const outside = name === 'blue' ? blueOutside : redOutside;
+    if (row !== 1 || current.row !== 1 || col !== outside) return;
+    const between = Array.from(pieces).some(([key, p]) =>
+      key !== name && p.row === row && p.col > Math.min(current.col, col) && p.col < Math.max(current.col, col));
+    if (between) return;
+    if (hidePiece && name === 'blue') {
+      board.querySelector('[data-piece="blue"]').hidden = true;
+      return;
+    }
+    if (rejectExit && name === 'blue') {
+      document.querySelector('#finished').hidden = false;
+      return;
+    }
+    pieces.delete(name);
+    paintPieces();
+    if (pieces.size === 0) {
+      document.querySelector('#finished').hidden = false;
+      document.querySelector('#win').hidden = false;
+    }
+  });
+})();
+</script>
+</body>
+</html>

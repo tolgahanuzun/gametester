@@ -18,6 +18,8 @@ export interface ModelBudgetGate {
   settleAttempt?(reservedCostUsd: number | undefined, actualCostUsd: number | null | undefined, attemptId?: string): void;
 }
 
+import type { MapAdvisory } from "../../intelligence/runtime.js";
+
 export interface BoundedObservationContext {
   runId: string;
   goal: string;
@@ -44,6 +46,8 @@ export interface BoundedObservationContext {
   recoveryReason?: string;
   helperAdvice?: string;
   advisoryOnly?: boolean;
+  mapAdvisory?: MapAdvisory;
+  branchStrategy?: "safe"|"creative"|"learned";
   /** Source text is allowed only for the explicit user-requested guide draft. */
   guideEvidence?: string;
   /** Global budget gate; providers must call consumeAttempt() before every HTTP request. */
@@ -73,6 +77,8 @@ export interface ModelDecision {
   note?: string;
   confidence?: number;
   invalidOutput?: boolean;
+  mapCandidateId?: string;
+  boardObservation?: unknown;
   /** Safe host-side diagnostic for an optional helper failure. */
   advisoryError?: string;
   proposedFindings?: ModelProposedFinding[];

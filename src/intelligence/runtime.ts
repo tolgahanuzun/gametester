@@ -1,0 +1,302 @@
+import crypto from "node:crypto";
+import { z } from "zod";
+import type { Observation } from "../contracts/observation.js";
+import type { Scenario } from "../contracts/manifest.js";
+import type { PlannedAction, PolicyDecision } from "../policies/policy.js";
+import { applicableLessons, describeLesson, scoreLearnedAction, type ExperienceBoard, type KnowledgeSnapshot, type LearningScope } from "./learning/index.js";
+import { listLegalExits, matchesPredictedBoard, parseBoardState, pieceShape, planBoard, resolveCalibration, toBrowserAction, validateSemanticAction, type BoardState, type GameMap, type SemanticAction, type VisibleDom } from "./map/index.js";
+import type { VersionedGameMap } from "./registry.js";
+
+export const IntelligenceOptionsSchema = z.object({
+  mode: z.enum(["assist", "auto"]).default("assist"),
+  learn: z.boolean().default(true),
+  levelGoal:z.boolean().default(false),
+  allowSourceMap:z.boolean().default(false),
+  branches: z.number().int().min(1).max(3).default(1),
+  checkpointRunId: z.string().regex(/^run_[a-f0-9]+$/).optional(),
+}).strict();
+export type IntelligenceOptions = z.input<typeof IntelligenceOptionsSchema>;
+
+export interface FrozenIntelligence extends VersionedGameMap {
+  scope: LearningScope;
+  knowledge: KnowledgeSnapshot;
+  mode: "assist" | "auto";
+  learn: boolean;
+  levelGoal?:boolean;
+  /** Per-run consent for source-derived map data only, not general probes or source analysis. */
+  allowSourceMap?:boolean;
+  strategy: "safe" | "creative" | "learned";
+  branches: number;
+  checkpoint?: import("./checkpoint.js").EngineCheckpoint;
+}
+export interface RenderedBoard {
+  level: string;
+  rect: { x: number; y: number; width: number; height: number };
+  phase: "playing" | "complete" | "failed";
+  invalid?: boolean;
+  pieces: Array<{ id: string | null; cells: Array<{ x: number; y: number }>; color: string; locked?: boolean }>;
+}
+
+// Serialized by Playwright in compiled and tsx subprocesses. Avoid nested
+// named-function rewriting. Read only what is displayed, except an explicitly
+// allowed assisted piece ID (never hidden board state or page code).
+export const BOARD_CAPTURE = {
+  read(input: { config: VisibleDom; assisted: boolean }): RenderedBoard | null {
+    try {
+      const visible = {
+        rect(node: Element | null) {
+          if (!node || !node.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) return null;
+          const r = node.getBoundingClientRect();
+          if (r.width <= 0 || r.height <= 0 || r.left < 0 || r.top < 0 || r.right > innerWidth + 0.1 || r.bottom > innerHeight + 0.1) return null;
+          return { x: r.x, y: r.y, width: r.width, height: r.height };
+        },
+        center(r: {x:number;y:number;width:number;height:number}) {
+          return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
+        },
+      };
+      const c = input.config;
+      const board = document.querySelector(c.boardSelector);
+      const rect = visible.rect(board);
+      const levelNode = document.querySelector(c.levelSelector);
+      if (!board || !rect || !visible.rect(levelNode) || !(levelNode instanceof HTMLElement)) return null;
+      const phase = c.failedSelector && visible.rect(document.querySelector(c.failedSelector)) ? "failed"
+        : c.completeSelector && visible.rect(document.querySelector(c.completeSelector)) ? "complete"
+          : "playing";
+      const result: RenderedBoard = { level: levelNode.innerText.trim(), rect, phase, pieces: [] };
+      for (const piece of board.querySelectorAll(c.pieceSelector)) {
+        const r = visible.rect(piece);
+        if (!r) { result.invalid = true; break; }
+        const nodes = c.cellSelector ? [...piece.querySelectorAll(c.cellSelector)] : [piece];
+        const cells: RenderedBoard["pieces"][number]["cells"] = [];
+        let color = "";
+        for (const node of nodes) {
+          const box = visible.rect(node);
+          if (!box) { result.invalid = true; break; }
+          const center = visible.center(box);
+          const at = document.elementFromPoint(center.x, center.y);
+          // Overlay defeats visibility. Do not mine pieces obscured by a modal.
+          if (!at || (at !== node && !node.contains(at))) { result.invalid = true; break; }
+          const paint = getComputedStyle(node).backgroundColor;
+          if (color && color !== paint) result.invalid = true;
+          color = paint;
+          cells.push(center);
+        }
+        if (cells.length !== nodes.length || cells.length === 0 || !Object.hasOwn(c.palette, color)) result.invalid = true;
+        if (result.invalid) break;
+        const lock = c.lockedSelector ? visible.rect(piece.querySelector(c.lockedSelector)) !== null : undefined;
+        result.pieces.push({ id: input.assisted && c.pieceIdAttribute ? piece.getAttribute(c.pieceIdAttribute) : null, cells, color: c.palette[color]!, locked:lock });
+      }
+      return result;
+    } catch { return null; }
+  },
+}.read;
+
+export function materializeBoard(
+  engine: FrozenIntelligence, observation: Observation, raw: RenderedBoard | null, attempt: number,
+  prior?: BoardState | null,
+): BoardState | null {
+  const level = engine.map.levels.find((l) => l.id === raw?.level);
+  if (!raw || raw.invalid || !level || (raw.phase === "playing" && raw.pieces.length === 0)) return null;
+  const { rows, cols } = level.topology;
+  const { rect } = raw;
+  const used = new Set<string>();
+  let pieces: BoardState["pieces"] = [];
+  try {
+    for (const piece of raw.pieces) {
+      const cells = piece.cells.map(({ x,y }) => [Math.floor((y-rect.y)*rows/rect.height), Math.floor((x-rect.x)*cols/rect.width)] as [number,number])
+        .sort(([ar,ac],[br,bc]) => ar-br || ac-bc);
+      const signature = JSON.stringify(cells);
+      const known = prior?.pieces.find((p) => p.color === piece.color && JSON.stringify([...p.cells].sort(([ar,ac],[br,bc])=>ar-br||ac-bc)) === signature);
+      const fallback = `p-${cells[0]![0]}-${cells[0]![1]}`;
+      let id = piece.id ?? known?.id ?? fallback;
+      if (used.has(id)) id = fallback;
+      if (used.has(id)) return null;
+      used.add(id);
+      const shape = pieceShape(engine.map,cells);
+      pieces.push({ id, color: piece.color, cells, lock: { status: piece.locked===undefined?"unknown":piece.locked?"locked":"none" }, ...(shape ? { shape } : {}) });
+    }
+    // A map that models unlocks cannot infer them from bare rectangles.
+    if (!engine.map.rules.some((rule) => rule.type === "ability")) {
+      pieces = pieces.map((p) => ({ ...p, lock: { status: "none" } }));
+    }
+    const board = {
+      observationId: observation.observationId, stateId: observation.observationId, mapVersion: engine.map.rulesetVersion,
+      levelId: level.id, attempt, phase: raw.phase, confidence: "observed", pieces,
+      counters: { pieces: pieces.length }, uncertainties: [],
+      calibration: { observationId: observation.observationId, viewportCss: observation.viewportCss, boardRect: rect },
+    };
+    return parseBoardState(board, engine.map);
+  } catch {
+    return null;
+  }
+}
+
+export function boardFingerprint(board: BoardState): string {
+  const data = board.pieces.map((p) => JSON.stringify([
+    p.color, p.shape ?? null, p.lock.status, p.cells.map((c) => c.join(",")).sort(),
+  ])).sort();
+  return crypto.createHash("sha256").update(JSON.stringify([board.levelId, data])).digest("hex");
+}
+export const experienceBoard = (map: GameMap, board: BoardState): ExperienceBoard => ({
+  observationId: board.observationId, levelId: board.levelId, pieces: board.pieces,
+  legalExits: listLegalExits(map, board),
+});
+
+export interface SemanticGuard {
+  before: BoardState;
+  action: SemanticAction;
+  expected: BoardState;
+}
+export type MappedAction = PlannedAction & { semanticGuard: SemanticGuard };
+
+interface Candidate {
+  id: string;
+  reason: string;
+  actions: SemanticAction[];
+  score: number;
+}
+
+export interface MapAdvisory {
+  mapVersion: string;
+  knowledgeRevision: number;
+  observationId: string;
+  status: string;
+  candidates: Array<{ id: string; reason: string; actions: SemanticAction[] }>;
+  lessons: string[];
+  vision?: { levels: Array<{ id: string; rows: number; cols: number }>; controls: GameMap["controls"] };
+}
+
+export class IntelligenceSession {
+  readonly counters = { mapLookups: 0, mappedActions: 0, verifiedTransitions: 0, guardMisses: 0, learnedReorders: 0, visualFallbacks: 0, inferredActions:0 };
+  private board: BoardState | null = null;
+  private candidates: Candidate[] = [];
+  private queue: SemanticAction[] = [];
+  private suppressedFingerprint: string | null = null;
+  private attempt = 1;
+  private lastLevel: string | null = null;
+  private lastPhase: RenderedBoard["phase"] | null = null;
+
+  constructor(readonly config: FrozenIntelligence, readonly observationMode: Scenario["observationMode"]) {}
+  get mode() { return this.observationMode === "visual-only" && !this.config.allowSourceMap ? "visual-only" : "source-assisted"; }
+  get currentBoard() { return this.board; }
+  invalidate() { this.queue=[];this.candidates=[];this.board=null; }
+
+  observe(observation: Observation, raw: RenderedBoard | null, expected?: BoardState) {
+    if (raw?.level && this.lastLevel !== null && (raw.level !== this.lastLevel ||
+        (raw.phase === "playing" && this.lastPhase !== null && this.lastPhase !== "playing"))) {
+      this.attempt++;
+      this.queue = [];
+      this.suppressedFingerprint = null;
+    }
+    if (raw?.level) { this.lastLevel = raw.level; this.lastPhase = raw.phase; }
+    this.board = materializeBoard(this.config, observation, raw, this.attempt, expected ?? this.board);
+    return this.board;
+  }
+
+  acceptVisionBoard(observation:Observation,value:unknown) {
+    if (this.board || this.mode==="visual-only" || !value || typeof value!=="object") return false;
+    const raw=value as Record<string,unknown>;
+    const levelId=raw["levelId"];
+    if (typeof levelId!=="string") return false;
+    const level=this.config.map.levels.find((item)=>item.id===levelId);
+    if (!level) return false;
+    try {
+      const calibration=raw["boardRect"] ? {observationId:observation.observationId,viewportCss:observation.viewportCss,boardRect:raw["boardRect"]}
+        : resolveCalibration(level,observation);
+      const parsed=parseBoardState({
+        stateId:observation.observationId,mapVersion:this.config.map.rulesetVersion,levelId,
+        attempt:this.attempt,observationId:observation.observationId,phase:"playing",confidence:"inferred",
+        pieces:raw["pieces"],calibration,uncertainties:[],
+      },this.config.map);
+      if (parsed.pieces.length===0 || !parsed.calibration) return false;
+      this.board=parsed;
+      return true;
+    } catch { return false; }
+  }
+
+  query(observation: Observation): MapAdvisory {
+    this.candidates = [];
+    const { mapVersion, knowledge, map, strategy } = this.config;
+    const base: MapAdvisory = { mapVersion, knowledgeRevision: knowledge.revision, observationId: observation.observationId, status: "unknown", candidates: [], lessons: [] };
+    const board = this.board;
+    if (!board || board.observationId !== observation.observationId || board.phase !== "playing") {
+      this.counters.visualFallbacks++;
+      // A visual-only VLM must not be gifted a hidden level map. An explicit
+      // source-assisted canvas run can use the schema for current-frame reading.
+      return this.mode === "visual-only" || this.config.mode!=="auto" ? base : { ...base, vision: {
+        levels: map.levels.map(({ id, topology: { rows,cols } })=>({id,rows,cols})), controls: map.controls,
+      } };
+    }
+    base.lessons = applicableLessons(knowledge, { mode: this.mode, board: experienceBoard(map,board) }).map(describeLesson);
+    if (board.confidence==="observed" && boardFingerprint(board) === this.suppressedFingerprint) return { ...base, status: "guard_diverged" };
+    if (this.queue.length) return { ...base, status: "guarded_route_continuation" };
+    const scoreAction = (action:SemanticAction,before:BoardState,expected:BoardState) => scoreLearnedAction(knowledge,{
+      mode:this.mode,action,before:experienceBoard(map,before),expected:experienceBoard(map,expected),
+    });
+    const result = planBoard(map, board, { strategy: strategy === "creative" ? "creative" : "safe",
+      ...(strategy !== "creative" && knowledge.lessons.length ? {scoreAction} : {}) });
+    this.counters.mapLookups++;
+    base.status = result.status;
+    const level=map.levels.find((v)=>v.id===board.levelId);
+    const calibration=board.calibration??(level?resolveCalibration(level,observation):null);
+    const original = result.candidates.flatMap((candidate, i) => {
+      const first = candidate.actions[0];
+      if (!first || !calibration || !toBrowserAction(map,board,first,calibration,{allowInferred:this.config.mode==="auto"})) return [];
+      const expected = validateSemanticAction(map, board, first);
+      const score = first && expected ? scoreLearnedAction(knowledge,{
+        mode: this.mode, action: first, before: experienceBoard(map,board), expected: experienceBoard(map,expected),
+      }) : 0;
+      return [{ id: `${observation.observationId}:${i}`, reason:candidate.reason, actions:candidate.actions, score }];
+    });
+    this.candidates = strategy === "creative" ? original : [...original].sort((a,b)=>b.score-a.score);
+    if (original[0] && this.candidates[0]?.id !== original[0].id) this.counters.learnedReorders++;
+    base.candidates = this.candidates.map(({ id,reason,actions })=>({id,reason,actions}));
+    if (!base.candidates.length && result.candidates.length) base.status="unprojectable";
+    return base;
+  }
+
+  planned(observation: Observation, candidateId?: string): PolicyDecision | null {
+    const board = this.board;
+    if (!board || board.observationId !== observation.observationId) return null;
+    let current = this.queue[0];
+    let picked: Candidate | undefined;
+    if (!current) {
+      picked = typeof candidateId === "string" ? this.candidates.find((v)=>v.id===candidateId)
+        : this.config.mode === "auto" ? this.candidates[0] : undefined;
+      current = picked?.actions[0];
+    }
+    if (!current) return null;
+    const { map } = this.config;
+    const level = map.levels.find((v)=>v.id===board.levelId);
+    const calibration = board.calibration ?? (level ? resolveCalibration(level,observation) : null);
+    const expected = validateSemanticAction(map, board, current);
+    const spec = calibration ? toBrowserAction(map, board, current, calibration,{allowInferred:this.config.mode==="auto"}) : null;
+    if (!expected || !spec) {
+      this.queue = [];
+      return null;
+    }
+    // Always re-read before the next step. Model-inferred coordinates are
+    // hints only; never replay an inferred multi-action chain.
+    this.queue = board.confidence === "observed" ? (picked ? picked.actions.slice(1) : this.queue.slice(1)) : [];
+    const planned: MappedAction = { spec, semanticGuard: { before:board, action:current, expected }, description:`Map ${current.kind} ${current.pieceId}` };
+    return { plan:[planned], source:"intelligence", decisionOutcome:"action" };
+  }
+
+  confirm(guard: SemanticGuard, after: BoardState | null, dispatched: boolean): "unverified"|"passed"|"failed" {
+    this.counters.mappedActions++;
+    if (guard.before.confidence !== "observed") {
+      this.counters.inferredActions++;
+      this.queue=[];
+      return "unverified" as const;
+    }
+    const verified = dispatched && guard.before.confidence === "observed" && after !== null &&
+      after.observationId !== guard.before.observationId && matchesPredictedBoard(guard.expected,after);
+    if (verified) this.counters.verifiedTransitions++;
+    else {
+      this.queue = [];
+      this.counters.guardMisses++;
+      if (after) this.suppressedFingerprint = boardFingerprint(after);
+    }
+    return verified ? "passed" as const : "failed" as const;
+  }
+}

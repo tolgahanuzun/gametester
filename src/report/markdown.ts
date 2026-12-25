@@ -33,6 +33,11 @@ export interface ReportMetrics {
   gameClockPausedMs?: number;
   actionsCount: number;
   modelCallsCount: number;
+  intelligence?: {
+    mode:string; mapVersion:string; knowledgeRevision:number; strategy:string; learningError:boolean;
+    mapLookups:number; mappedActions:number; verifiedTransitions:number; guardMisses:number;
+    learnedReorders:number; visualFallbacks:number; inferredActions:number; checkpointLevel?:string;
+  };
   decisionCount?: number;
   attemptCount?: number;
   artifactBytes: number;
@@ -165,6 +170,11 @@ export function renderReport(input: ReportInput): string {
     }
     const reasons = Object.entries(metrics.modelRoles.escalations).map(([reason, count]) => `${reason}: ${count}`);
     if (reasons.length) lines.push(`- **Helper escalations:** ${reasons.join(", ")}`);
+  }
+  if (metrics.intelligence) {
+    const m = metrics.intelligence;
+    lines.push(`- **Learning Engine:** ${m.mode}/${m.strategy}; map ${m.mapVersion.slice(0,12)}, knowledge revision ${m.knowledgeRevision}; ${m.verifiedTransitions}/${m.mappedActions} verified transitions, ${m.guardMisses} guard misses, ${m.inferredActions} unverified vision steps, ${m.learnedReorders} learned reorders.`);
+    if (m.learningError) lines.push("- **Learning evidence:** some records could not be saved.");
   }
   if (metrics.gameGuideApplied) lines.push("- **Project guide:** frozen at enqueue and used as gameplay context.");
   const usageBits = [

@@ -74,6 +74,8 @@ export const JS_PAPER_PLANNER = String.raw`
       byId('playtime').value = plan.mode === 'explore' ? '15' : '';
       byId('duration-minutes').value = '15';
       byId('extra-instruction').value = '';
+      byId('learning-source-map').checked=false;
+      byId('learning-checkpoint').value='';
       plan.scenarioId = scenario ? scenario.id : null;
       plan.profiles = scenario ? [scenario.profile] : [];
       plan.build = desk.projectId === project.projectId ? desk.build : null;
@@ -86,6 +88,10 @@ export const JS_PAPER_PLANNER = String.raw`
   function setPlanScenario(s, keepPreset) {
     var changed = !s || plan.scenarioId !== s.id;
     var previousMode = plan.mode;
+    if (changed) {
+      byId('learning-source-map').checked=false;
+      byId('learning-checkpoint').value='';
+    }
     plan.scenarioId = s ? s.id : null;
     if (s) {
       plan.mode = s.mode;
@@ -235,6 +241,8 @@ export const JS_PAPER_PLANNER = String.raw`
     }
     if (!plan.profiles.length) return 'paper.selectDevice';
     if (plan.profiles.length > 4) return 'paper.tooManyDevices';
+    if (s.mode==='explore' && byId('learning-mode').value &&
+        (Number(byId('learning-branches').value)>1||byId('learning-checkpoint').value.trim()) && plan.profiles.length!==1) return 'le.oneProfile';
     if (matchingBuilds(state.project, s).length && !byId('build-select').value) return 'paper.buildMissing';
     if (s.mode === 'explore' && !state.project.gameGuide?.trim()) return 'pr.guideRequired';
     if (!preset || (s.mode === 'explore' && preset.maxModelCalls < 1)) return 'err.code.invalid_input';
@@ -246,7 +254,18 @@ export const JS_PAPER_PLANNER = String.raw`
     if (!state.project || state.project.projectId !== plan.projectId) return;
     var s = getPaperScenario(), preset = plannerPreset();
     var issue = plannerIssue(s, preset), valid = !issue;
+    var learningField=byId('learning-engine-field');
+    var currentMapPath=mapPath();
+    if (currentMapPath!==mapStatusPath) {
+      mapStatusPath=currentMapPath;
+      var mapResult=byId('learning-map-result');
+      delete mapResult.dataset.mapStatus;
+      delete mapResult.dataset.requiresSourceMap;
+      mapResult.textContent='';
+    }
+    learningField.hidden=s?.mode!=='explore';
     var count = s ? plan.profiles.length : 0;
+    if (!learningField.hidden && byId('learning-mode').value) count *= Number(byId('learning-branches').value)||1;
     byId('summary-count').textContent = count;
     byId('summary-scope').textContent = t('paper.scopeSummary', { scenarios: s ? 1 : 0, profiles: plan.profiles.length });
     var badge = byId('planner-status');
@@ -303,6 +322,12 @@ export const JS_PAPER_PLANNER = String.raw`
     if (getPaperScenario()?.mode === 'explore' && extraInstruction) body.extraInstruction = extraInstruction;
     var minutes = selectedMinutes();
     if (minutes !== undefined) body.durationMinutes = minutes;
+    var mode=byId('learning-mode').value;
+    if (getPaperScenario()?.mode==='explore' && mode) {
+      var checkpointRunId=byId('learning-checkpoint').value.trim();
+      body.intelligence={mode:mode,branches:Number(byId('learning-branches').value),learn:byId('learning-record').checked,levelGoal:byId('learning-level-race').checked,allowSourceMap:byId('learning-source-map').checked};
+      if (checkpointRunId) body.intelligence.checkpointRunId=checkpointRunId;
+    }
     var id = byId('idem').value.trim();
     if (!id) {
       var signature = JSON.stringify(body);
@@ -359,7 +384,7 @@ export const JS_PAPER_PLANNER = String.raw`
   }
   byId('planner-edit-guide').onclick = function () { if (state.project) goProjectGuide(state.project.projectId); };
   byId('open-add').onclick = function () { choosePaperProject(false); };
-  byId('build-select').onchange = function (e) { plan.build = Number(e.target.value) || null; plan.key = null; renderPlanner(); };
+  byId('build-select').onchange = function (e) { plan.build = Number(e.target.value) || null; byId('learning-source-map').checked=false; byId('learning-checkpoint').value=''; plan.key = null; renderPlanner(); };
   byId('compare-modes').onclick = function () {
     openPaperDialog(t('paper.modeCompare'), function (body) {
       modeTypes.forEach(function (mode) {
@@ -400,6 +425,12 @@ export const JS_PAPER_PLANNER = String.raw`
     byId('preset').value = cfg.presetId || s?.preset || '';
     byId('goal').value = cfg.goal || '';
     byId('extra-instruction').value = cfg.extraInstruction || '';
+    byId('learning-mode').value=cfg.intelligence?.mode||'';
+    byId('learning-branches').value=String(cfg.intelligence?.branches||1);
+    byId('learning-record').checked=cfg.intelligence?.learn!==false;
+    byId('learning-level-race').checked=cfg.intelligence?.levelGoal===true;
+    byId('learning-source-map').checked=cfg.intelligence?.allowSourceMap===true;
+    byId('learning-checkpoint').value=cfg.intelligence?.checkpointRunId||'';
     byId('qa-template').value = '';
     var duration = cfg.durationMinutes;
     if (plan.mode === 'explore' && duration && duration < 15) duration = 15;
@@ -410,6 +441,48 @@ export const JS_PAPER_PLANNER = String.raw`
     setMsg(t(s && (!cfg.buildVersion || byId('build-select').value) ? 'paper.planLoaded' : 'paper.buildMissing'), !s);
     byId('paper-dialog').close();
   }
+  var mapRequest=0;
+  var mapStatusPath=null;
+  function mapPath() {
+    var s=getPaperScenario();
+    if (!state.project || s?.mode!=='explore') return null;
+    var v=Number(byId('build-select').value);
+    return '/api/projects/'+encodeURIComponent(state.project.projectId)+'/mapping/'+encodeURIComponent(s.id)+(v>0?'?buildVersion='+v:'');
+  }
+  async function mapStatus(importing) {
+    var endpoint=mapPath(), output=byId('learning-map-result'), request=++mapRequest;
+    if (!endpoint) return;
+    try {
+      if (importing) {
+        var file=byId('learning-map-file').files[0];
+        if (!file) { output.textContent=t('le.needFile');return; }
+        var parsed=JSON.parse(await file.text());
+        if (request!==mapRequest || endpoint!==mapPath()) return;
+        await api(endpoint,paperJson(parsed));
+      }
+      var data=await api(endpoint);
+      if (request!==mapRequest || endpoint!==mapPath()) return;
+      var status=data.map ? t('le.active',{version:data.map.mapVersion.slice(0,12),levels:data.map.levels,revision:data.map.revision}) : t('le.noMap');
+      output.dataset.requiresSourceMap = data.map?.requiresSourceMapOptIn?'1':'';
+      output.dataset.mapStatus=status;
+      renderMapStatus();
+      if (importing && !byId('learning-mode').value) {
+        byId('learning-mode').value='assist';plan.key=null;renderPlannerSummary();
+      }
+    } catch(err) {
+      if (request===mapRequest && endpoint===mapPath()) output.textContent=localizeError(err);
+    }
+  }
+  function renderMapStatus() {
+    var output=byId('learning-map-result');
+    if (output.dataset.mapStatus)
+      output.textContent=output.dataset.mapStatus+(output.dataset.requiresSourceMap==='1'&&!byId('learning-source-map').checked?' · '+t('le.sourceMapRequired'):'');
+  }
+  byId('learning-map-import').onclick=function(){void mapStatus(true);};
+  byId('learning-map-status').onclick=function(){void mapStatus(false);};
+  ['learning-mode','learning-branches','learning-record','learning-checkpoint','learning-level-race','learning-source-map'].forEach(function(id){
+    byId(id).addEventListener('change',function(){plan.key=null;renderMapStatus();renderPlannerSummary();});
+  });
   byId('save-plan').onclick = function () {
     var config = plannerBody();
     if (!config) return;

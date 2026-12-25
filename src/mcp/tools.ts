@@ -1,4 +1,7 @@
 import { z } from "zod";
+import { IntelligenceOptionsSchema } from "../intelligence/runtime.js";
+import { GameMapSchema } from "../intelligence/map/index.js";
+
 import {
   AppError,
   ConflictError,
@@ -19,6 +22,18 @@ export interface ToolDefinition {
   inputSchema: Record<string, unknown>;
 }
 
+const MapSelectionInput=z.object({projectId:z.string().min(1),scenarioId:z.string().min(1),buildVersion:z.number().int().positive().optional()}).strict();
+const MapImportInput=MapSelectionInput.extend({map:z.record(z.string(),z.unknown())});
+const MapQueryInput=z.object({runId:z.string().min(1),observationId:z.string().regex(/^obs_\d+$/)}).strict();
+const mapTools: ToolDefinition[] = [
+  {name:"get_game_map_schema",description:"Read the Game Map JSON v1 schema to prepare a private mapping for a registered game.",inputSchema:{type:"object",properties:{},additionalProperties:false}},
+  {name:"import_game_map",description:"Validate and activate a private Game Map JSON for an exact project target and build.",inputSchema:z.toJSONSchema(MapImportInput)},
+  {name:"get_game_map",description:"Read active map version and lesson-count metadata without returning source or save data.",inputSchema:z.toJSONSchema(MapSelectionInput)},
+  {name:"query_run_map",description:"Read map-backed candidate actions for the exact current run observation. Does not perform actions.",inputSchema:z.toJSONSchema(MapQueryInput)},
+  {name:"get_learning_report",description:"Read completed-session learning counts; optionally include private state evidence and unverified candidates.",inputSchema:{type:"object",properties:{runId:{type:"string"},includeEvidence:{type:"boolean"}},required:["runId"],additionalProperties:false}},
+  {name:"get_learning_batch",description:"Read independent learning branch results and identify the earliest externally verified winner.",inputSchema:{type:"object",properties:{batchId:{type:"string"}},required:["batchId"],additionalProperties:false}},
+  {name:"cancel_learning_batch",description:"Cancel only active/queued members of the specified Learning Engine batch.",inputSchema:{type:"object",properties:{batchId:{type:"string"}},required:["batchId"],additionalProperties:false}},
+];
 export const TOOL_DEFINITIONS: ToolDefinition[] = [
   {
     name: "list_projects",
@@ -47,6 +62,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
         profileId: { type: "string" },
         presetId: { type: "string" },
         idempotencyKey: { type: "string" },
+        intelligence: z.toJSONSchema(IntelligenceOptionsSchema,{io:"input"}),
       },
       required: ["projectId", "scenarioId"],
       additionalProperties: false,
@@ -176,6 +192,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
       additionalProperties: false,
     },
   },
+  ...mapTools,
 ];
 
 const ListProjectsInput = z.object({}).strict();
@@ -187,6 +204,7 @@ const StartRunInput = z
     profileId: z.string().min(1).optional(),
     presetId: z.string().min(1).optional(),
     idempotencyKey: z.string().min(1).max(128).optional(),
+    intelligence:IntelligenceOptionsSchema.optional(),
   })
   .strict();
 const GetRunInput = z.object({ runId: z.string().min(1) }).strict();
@@ -266,20 +284,22 @@ export async function callTool(
       }
       case "start_run": {
         const input = StartRunInput.parse(args);
-        const result = service.startRun(
+        const result = service.startRunBatch(
           {
             projectId: input.projectId,
             scenarioId: input.scenarioId,
             profileId: input.profileId,
             presetId: input.presetId,
             idempotencyKey: input.idempotencyKey ?? null,
+            intelligence:input.intelligence,
           },
           { requireLiveWorker: true, guidedStart: true },
         );
         return ok({
-          runId: result.run.runId,
+          runId: result.runs[0]!.runId,
           batchId: result.batchId,
-          state: result.run.state,
+          state: result.runs[0]!.state,
+          ...(result.runs.length>1?{runIds:result.runs.map((run)=>run.runId)}:{}),
           created: result.created,
         });
       }
@@ -366,6 +386,29 @@ export async function callTool(
         const input = ListCoverageInput.parse(args);
         return ok({ records: service.store.listCoverageRecords(input.projectId, input.buildDigest) });
       }
+      case "get_game_map_schema":
+        ListProjectsInput.parse(args);
+        return ok({schema:z.toJSONSchema(GameMapSchema,{io:"input"})});
+      case "import_game_map": {
+        const {projectId,scenarioId,buildVersion,map}=MapImportInput.parse(args);
+        return ok(service.importGameMap(projectId,scenarioId,map,buildVersion));
+      }
+      case "get_game_map": {
+        const {projectId,scenarioId,buildVersion}=MapSelectionInput.parse(args);
+        return ok({map:service.getGameMap(projectId,scenarioId,buildVersion)});
+      }
+      case "query_run_map": {
+        const {runId,observationId}=MapQueryInput.parse(args);
+        return ok({advisory:service.queryRunMap(runId,observationId)});
+      }
+      case "get_learning_report": {
+        const input=GetRunInput.extend({includeEvidence:z.boolean().optional()}).parse(args);
+        return ok({learning:service.getLearningReport(input.runId,input.includeEvidence)});
+      }
+      case "get_learning_batch":
+        return ok(service.getIntelligenceBatch(BatchIdInput.parse(args).batchId));
+      case "cancel_learning_batch":
+        return ok({runs:service.cancelIntelligenceBatch(BatchIdInput.parse(args).batchId)});
       default: {
         throw new InvalidInputError(`Unknown tool: ${name}`);
       }

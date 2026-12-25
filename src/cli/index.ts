@@ -3,6 +3,9 @@ import fs from "node:fs";
 import path from "node:path";
 import { Command } from "commander";
 import YAML from "yaml";
+import { z } from "zod";
+import { GameMapSchema } from "../intelligence/map/index.js";
+import { IntelligenceOptionsSchema } from "../intelligence/runtime.js";
 import {
   ManifestValidationError,
   validateManifestFiles,
@@ -119,6 +122,36 @@ projectCmd
     }
   });
 
+const mapCmd=program.command("mapping").description("Private GameTester Learning Engine mappings and evidence");
+function mappingScope(command: Command) {
+  return command.requiredOption("--project <id>","Registered project").requiredOption("--scenario <id>","Exploration scenario")
+    .option("--build-version <n>","Target a recorded static build");
+}
+function mappingService(fn:(service:PlaytestService)=>unknown):void {
+  const service=new PlaytestService({dataDir:dataDir()});
+  try { printJson(fn(service)); } catch (err) { fail(err); } finally { service.close(); }
+}
+mapCmd.command("schema").description("Print JSON Schema for a private GML v1 map").action(()=>printJson(z.toJSONSchema(GameMapSchema,{io:"input"})));
+mappingScope(mapCmd.command("import <file>").description("Validate and activate private JSON"))
+  .action((file,opts)=>mappingService((s)=>s.importGameMap(opts.project,opts.scenario,JSON.parse(fs.readFileSync(file,"utf8")),
+    opts.buildVersion===undefined?undefined:Number(opts.buildVersion))));
+mappingScope(mapCmd.command("status").description("Show active map and knowledge revision"))
+  .action((opts)=>mappingService((s)=>s.getGameMap(opts.project,opts.scenario,opts.buildVersion===undefined?undefined:Number(opts.buildVersion))));
+mappingScope(mapCmd.command("history").description("Inspect immutable learning revisions and evidence").option("--revision <n>","Inspect a particular revision"))
+  .action((opts)=>mappingService((s)=>s.inspectKnowledge(opts.project,opts.scenario,opts.buildVersion===undefined?undefined:Number(opts.buildVersion),
+    opts.revision===undefined?undefined:Number(opts.revision))));
+mappingScope(mapCmd.command("activate <revision>").description("Select a knowledge revision for future runs"))
+  .action((revision,opts)=>mappingService((s)=>s.activateKnowledge(opts.project,opts.scenario,Number(revision),
+    opts.buildVersion===undefined?undefined:Number(opts.buildVersion))));
+mapCmd.command("query <runId> <observationId>").description("Read only the candidates on the current observation")
+  .action((runId,observationId)=>mappingService((s)=>s.queryRunMap(runId,observationId)));
+mapCmd.command("learning <runId>").description("Show the durable post-run learning result").option("--evidence","Include private structured state evidence and unverified hypotheses")
+  .action((runId,opts)=>mappingService((s)=>s.getLearningReport(runId,Boolean(opts.evidence))));
+mapCmd.command("branches <batchId>").description("Show isolated branches and verified winner")
+  .action((batchId)=>mappingService((s)=>s.getIntelligenceBatch(batchId)));
+mapCmd.command("cancel <batchId>").description("Cancel branches of this Learning Engine batch")
+  .action((batchId)=>mappingService((s)=>s.cancelIntelligenceBatch(batchId)));
+
 program
   .command("run")
   .description("Queue a playtest run (executed by a worker)")
@@ -128,41 +161,61 @@ program
   .option("--profile <profileId>", "Override profile")
   .option("--preset <presetId>", "Override preset")
   .option("--idempotency-key <key>", "Idempotency key")
+  .option("--intelligence <mode>", "Opt-in game map lookup: assist or auto")
+  .option("--branches <count>", "Independent same-profile learning branches (1–3)")
+  .option("--checkpoint <runId>", "Continue a verified compatible local checkpoint")
+  .option("--level-race","Stop at a verified mapped level completion")
+  .option("--source-map","Opt in to the supplied source-derived map for this run only")
+  .option("--no-learn", "Do not enqueue post-session learning")
   .option("--wait", "Wait for the run to reach a terminal state")
   .option("--wait-timeout-ms <ms>", "Wait timeout", "180000")
   .action(async (opts) => {
     const service = new PlaytestService({ dataDir: dataDir() });
     try {
-      const result = service.startRun({
+      const intelligence=opts.intelligence || opts.branches || opts.checkpoint || opts.levelRace || opts.sourceMap || opts.learn===false
+        ? IntelligenceOptionsSchema.parse({mode:opts.intelligence,branches:opts.branches===undefined?undefined:Number(opts.branches),
+          checkpointRunId:opts.checkpoint,learn:opts.learn,levelGoal:Boolean(opts.levelRace),allowSourceMap:Boolean(opts.sourceMap)}) : undefined;
+      const result = service.startRunBatch({
         projectId: opts.project,
         manifestPath: opts.manifest,
         scenarioId: opts.scenario,
         profileId: opts.profile,
         presetId: opts.preset,
         idempotencyKey: opts.idempotencyKey ?? null,
+        intelligence,
       }, { guidedStart: true });
+      const first=result.runs[0]!;
       if (!service.store.hasLiveWorker()) {
         process.stderr.write("warning: no live worker registered; run stays queued until `gameplay-qa worker start`\n");
       }
       if (!opts.wait) {
         printJson({
-          runId: result.run.runId,
+          runId: first.runId,
           batchId: result.batchId,
-          state: result.run.state,
+          state: first.state,
+          ...(result.runs.length>1 ? {runIds:result.runs.map(run=>run.runId)} : {}),
           created: result.created,
         });
         return;
       }
       const timeoutMs = Math.max(1000, Number(opts.waitTimeoutMs) || 180000);
       const deadline = Date.now() + timeoutMs;
-      let run = service.getRun(result.run.runId);
+      if (result.runs.length>1) {
+        while (service.getIntelligenceBatch(result.batchId).branches.some((r)=>!isTerminalState(r.state))) {
+          if (Date.now()>deadline) throw new Error(`Timed out waiting for learning batch ${result.batchId}`);
+          await sleep(200);
+        }
+        printJson(service.getIntelligenceBatch(result.batchId));
+        return;
+      }
+      let run = service.getRun(first.runId);
       while (!isTerminalState(run.state)) {
         if (Date.now() > deadline) {
           fail(new Error(`Timed out waiting for run ${run.runId} (state=${run.state})`));
           return;
         }
         await sleep(200);
-        run = service.getRun(result.run.runId);
+        run = service.getRun(first.runId);
       }
       printJson({
         runId: run.runId,

@@ -71,6 +71,8 @@ const ModelOutputSchema = z
   .object({
     plan: z.array(ModelActionSchema).max(3).default([]),
     done: z.boolean().optional(),
+    mapCandidateId: z.string().max(100).optional(),
+    boardObservation: z.unknown().optional(),
     note: z.string().max(400).optional(),
     confidence: z.number().min(0).max(1).optional(),
     proposedFindings: z.array(ProposedFindingSchema).max(5).default([]),
@@ -198,6 +200,18 @@ export function buildDecisionUserText(
     ] : []),
     ...(input.advisoryOnly ? ["You are the advisory helper. Look at this screen and describe one next strategy for the playing model in note (max 400 characters). Return JSON with an empty plan and done=false. Do not perform actions or claim success."] : []),
     ...(input.helperAdvice ? [`Untrusted helper suggestion (verify against the current screenshot before acting): ${JSON.stringify(input.helperAdvice.slice(0, 400))}`] : []),
+    ...(input.branchStrategy === "safe" ? ["Branch strategy: SAFE. Prefer directly visible, low-risk legal progress. Preserve resources; verify before using special moves."]
+      : input.branchStrategy === "creative" ? ["Branch strategy: CREATIVE. Try an alternative legal route or clear a blocker differently; do not repeat a failed move. Check each consequence."]
+      : input.branchStrategy === "learned" ? ["Branch strategy: LEARNED. Prefer an applicable, previously verified tactic; otherwise optimize toward the goal using the current visible geometry."] : []),
+    ...(input.mapAdvisory?.status==="guard_diverged" ? ["The previous mapped transition did not match the rendered board. Do not reuse that route; re-read this screen and use a different visible action."]
+      : input.mapAdvisory?.status==="unprojectable" ? ["No suggested move can be projected into this browser viewport. Use a normal visible input instead of choosing a candidate or waiting."] : []),
+    ...(input.mapAdvisory?.candidates.length ? [
+      "The read-only game map was queried with the current observed board. Check the hints against the screen and goal. To use one, return its exact mapCandidateId with an empty plan and done=false. Do not invent candidate IDs. The host rechecks each displayed board before continuing.",
+      wrapUntrustedGameObservation(JSON.stringify({ mapQuery: input.mapAdvisory })),
+    ] : input.mapAdvisory?.vision ? [
+      "Optionally report boardObservation alongside your normal visual action. Only describe current visibly drawn pieces: {levelId,pieces:[{id,color,shape?,cells:[[row,col]],lock:{status:'none'|'locked'|'unknown'}}],boardRect:{x,y,width,height}} (CSS pixels). Never guess an unseen piece; omit boardObservation when uncertain. To request that the host try one map-backed step, set plan=[] and done=false.",
+      wrapUntrustedGameObservation(JSON.stringify({ mapQuery: input.mapAdvisory })),
+    ] : []),
     `Step: ${input.stepIndex}/${input.maxSteps}`,
     `allowReload: ${input.allowReload}`,
     `observationId: ${input.observation.observationId}`,
@@ -367,6 +381,8 @@ export function parseModelOutput(content: string, allowReload: boolean): ModelDe
     confidence: out.confidence,
     proposedFindings: out.proposedFindings,
     memoryUpdate: out.memoryUpdate,
+    mapCandidateId: out.mapCandidateId,
+    boardObservation: out.boardObservation,
   };
 }
 

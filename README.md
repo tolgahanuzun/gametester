@@ -156,3 +156,7 @@ Targets must be declared in a validated manifest. Browser egress is constrained 
 ## License
 
 This project and its included fixtures are licensed under Apache-2.0. See [LICENSE](LICENSE).
+
+### Learning Engine
+
+Opt-in private game maps, guarded browser actions, verified branch checkpoints, and post-session learning: [setup and mapping-agent workflow](docs/learning-engine.md).

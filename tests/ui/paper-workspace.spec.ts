@@ -251,3 +251,54 @@ it("offers the local QA preset for an existing project without rewriting its exp
     removeDir(dir);
   }
 }, 45000);
+
+it("uses source-derived map data only after the explicit Paper planner opt-in",async()=>{
+  const dir=tempDir("gqa-paper-mapping-");
+  const source=fixture(dir);
+  const raw=JSON.parse(fs.readFileSync(source.manifest,"utf8"));
+  raw.gameGuide="Use the visible browser controls to complete the gate.";
+  raw.presets=[{id:"mapping-explore",maxModelCalls:10}];
+  raw.scenarios.push({id:"explore",targetId:"game",mode:"explore",profile:"desktop",preset:"mapping-explore",goal:"Explore the game"});
+  fs.writeFileSync(source.manifest,JSON.stringify(raw));
+  const service=new PlaytestService({dataDir:path.join(dir,"data")});
+  service.registerProject(source.manifest);
+  const build=service.recordInitialBuild("gate-workshop",source.v1,"index.html");
+  const map=path.join(dir,"private-map.json");
+  fs.writeFileSync(map,JSON.stringify({
+    schemaVersion:"1.0",gameId:"gate-workshop",buildDigest:build!.digest,rulesetVersion:"v1",
+    controls:{move:"drag"},
+    rules:[{id:"slide",type:"translation",directions:["right"],blockedBy:["board_void","occupied","solid"]}],
+    levels:[{id:"L1",topology:{kind:"masked_grid",rows:1,cols:1,mask:["1"]},goal:{type:"all_pieces_exited"},
+      gates:[{id:"red-out",boundaryCells:[[0,0]],outward:"right",accepts:{all:[{op:"color_eq",value:"red"}]}}]}],
+  }));
+  const server=await startUiServer({service,port:0});
+  const browser=await chromium.launch({headless:true,chromiumSandbox:process.env.GAMEPLAY_QA_CHROMIUM_NO_SANDBOX!=="1"});
+  try {
+    const page=await browser.newPage({viewport:{width:1200,height:900}});
+    const errors:string[]=[];
+    page.on("pageerror",(err)=>errors.push(err.message));
+    await page.goto(server.url+"/#new");
+    await page.locator("#language").selectOption("en");
+    await page.waitForFunction(()=>document.documentElement.lang==="en");
+    await page.locator("#mode-cards input[value=explore]").check();
+    await page.locator("#learning-engine-field > summary").click();
+    const consent=page.locator("#learning-source-map");
+    expect(await consent.isChecked()).toBe(false);
+    await page.locator("#learning-map-file").setInputFiles(map);
+    await page.locator("#learning-map-import").click();
+    await expect.poll(()=>page.locator("#learning-map-result").textContent()).toMatch(/requires source-assisted map opt-in/i);
+    expect(await consent.isChecked()).toBe(false);
+    await page.locator("#learning-mode").selectOption("auto");
+    await consent.check();
+    await expect.poll(()=>page.locator("#learning-map-result").textContent()).not.toMatch(/requires source-assisted map opt-in/i);
+    await page.locator("#start").click();
+    await page.waitForURL(url=>url.hash.startsWith("#batch/"));
+    const id=decodeURIComponent(new URL(page.url()).hash.split("/")[1]!);
+    const batch=service.getBatchSummary(id);
+    expect(batch.runs).toHaveLength(1);
+    expect(service.store.getRunSnapshot(batch.runs[0]!.runId)).toMatchObject({
+      scenario:{observationMode:"visual-only"},intelligence:{mode:"auto",allowSourceMap:true},
+    });
+    expect(errors).toEqual([]);
+  }finally{await browser.close();await server.close();service.close();removeDir(dir);}
+},45_000);

@@ -1,3 +1,4 @@
+import type { MapAdvisory } from "../intelligence/runtime.js";
 import type { ActionSpec } from "../contracts/action.js";
 import type { ActionOutcome } from "../contracts/action-outcome.js";
 import type { ObservedState } from "./observed-state.js";
@@ -105,6 +106,8 @@ export interface PolicyDecision {
   helperError?: string;
   /** An advisory model turn is accounted for but never dispatches browser input. */
   advisoryOnly?: boolean;
+  mapCandidateId?: string;
+  boardObservation?: unknown;
 }
 
 export interface PolicyContext {
@@ -130,6 +133,8 @@ export interface PolicyContext {
   projectAnalysisSummary?: string;
   gameGuide?: string | null;
   extraInstruction?: string | null;
+  mapAdvisory?: MapAdvisory;
+  branchStrategy?: "safe"|"creative"|"learned";
 }
 
 export interface PlayPolicy {

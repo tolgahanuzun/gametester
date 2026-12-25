@@ -44,7 +44,7 @@ export interface CreateBatchAndRunInput {
 }
 
 export interface CreateBatchAndRunsInput extends Omit<CreateBatchAndRunInput, "profileId" | "snapshotJson"> {
-  runs: Array<{ profileId: string; snapshotJson: string }>;
+  runs: Array<{ profileId: string; snapshotJson: string; isolatedBranch?: boolean }>;
 }
 
 export class LeaseLostError extends Error {
@@ -206,6 +206,8 @@ export class RunStore {
         run_id TEXT PRIMARY KEY,
         batch_id TEXT NOT NULL REFERENCES batches(batch_id),
         profile_id TEXT NOT NULL,
+        isolated_branch INTEGER NOT NULL DEFAULT 0,
+        learning_pending INTEGER NOT NULL DEFAULT 0,
         mode TEXT NOT NULL DEFAULT 'smoke',
         state TEXT NOT NULL,
         verdict TEXT,
@@ -224,6 +226,9 @@ export class RunStore {
         error_message TEXT,
         cancel_requested INTEGER NOT NULL DEFAULT 0,
         created_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS intelligence_branch_start (
+        batch_id TEXT PRIMARY KEY REFERENCES batches(batch_id), fingerprint TEXT NOT NULL
       );
       CREATE TABLE IF NOT EXISTS run_snapshots (
         run_id TEXT PRIMARY KEY REFERENCES runs(run_id),
@@ -288,6 +293,20 @@ export class RunStore {
     // Backward-compatible additive migration for databases created before
     // goalVerification was separated from stopReason/verdict.
     const columns = this.db.prepare("PRAGMA table_info(runs)").all() as Array<{ name?: unknown }>;
+    if (!columns.some((c) => c.name === "isolated_branch")) {
+      // Two workers may race to upgrade the same local database.
+      try { this.db.exec("ALTER TABLE runs ADD COLUMN isolated_branch INTEGER NOT NULL DEFAULT 0"); }
+      catch (error) {
+        if (!(this.db.prepare("PRAGMA table_info(runs)").all() as Row[]).some(c=>c["name"]==="isolated_branch")) throw error;
+      }
+    }
+    if (!columns.some((c) => c.name === "learning_pending")) {
+      try { this.db.exec("ALTER TABLE runs ADD COLUMN learning_pending INTEGER NOT NULL DEFAULT 0"); }
+      catch (error) {
+        if (!(this.db.prepare("PRAGMA table_info(runs)").all() as Row[]).some(c=>c["name"]==="learning_pending")) throw error;
+      }
+    }
+    this.db.exec("CREATE INDEX IF NOT EXISTS runs_learning_pending ON runs(state, finished_at) WHERE learning_pending=1;");
     if (!columns.some((c) => c.name === "goal_verification")) {
       this.db.exec("ALTER TABLE runs ADD COLUMN goal_verification TEXT");
     }
@@ -509,6 +528,24 @@ export class RunStore {
     return row ? (row as Row) : undefined;
   }
 
+  nextUnqueuedLearning(): Run|null {
+    const row=this.db.prepare(`SELECT run_id FROM runs WHERE learning_pending=1 AND state IN
+      ('completed','blocked','failed','cancelled','interrupted') ORDER BY finished_at LIMIT 1`).get();
+    return typeof row?.run_id==="string"?this.getRun(row.run_id):null;
+  }
+
+  markLearningQueued(runId:string):void {
+    this.db.prepare("UPDATE runs SET learning_pending=0 WHERE run_id=?").run(runId);
+  }
+
+  confirmBranchStart(batchId:string, fingerprint:string): boolean {
+    return this.withTransaction(()=>{
+      this.db.prepare("INSERT OR IGNORE INTO intelligence_branch_start(batch_id,fingerprint) VALUES (?,?)").run(batchId,fingerprint);
+      const row=this.db.prepare("SELECT fingerprint FROM intelligence_branch_start WHERE batch_id=?").get(batchId);
+      return row?.fingerprint===fingerprint;
+    });
+  }
+
   private insertRun(input: {
     batchId: string;
     profileId: string;
@@ -516,15 +553,17 @@ export class RunStore {
     runId?: string;
     createdAt: string;
     snapshotJson?: string;
+    isolatedBranch?: boolean;
   }): Run {
     const runId = input.runId ?? newId("run");
+    const parses = input.snapshotJson ? (JSON.parse(input.snapshotJson) as RunSnapshot) : null;
     this.db
       .prepare(
         `INSERT INTO runs (run_id, batch_id, profile_id, mode, state, verdict, stop_reason,
-                           lease_generation, created_at)
-         VALUES (?, ?, ?, ?, 'queued', NULL, NULL, 0, ?)`,
+                           lease_generation, created_at, isolated_branch, learning_pending)
+         VALUES (?, ?, ?, ?, 'queued', NULL, NULL, 0, ?, ?, ?)`,
       )
-      .run(runId, input.batchId, input.profileId, input.mode, input.createdAt);
+      .run(runId, input.batchId, input.profileId, input.mode, input.createdAt, input.isolatedBranch?1:0, parses?.intelligence?.learn?1:0);
     if (input.snapshotJson !== undefined) {
       this.db
         .prepare(
@@ -585,6 +624,7 @@ export class RunStore {
               mode: input.mode,
               createdAt: nowIso,
               snapshotJson: first.snapshotJson || undefined,
+              isolatedBranch: first.isolatedBranch,
             }));
           }
           return { batch, runs, created: false };
@@ -613,6 +653,7 @@ export class RunStore {
         mode: input.mode,
         createdAt: nowIso,
         snapshotJson: run.snapshotJson || undefined,
+        isolatedBranch: run.isolatedBranch,
       }));
       const batch = rowToBatch(
         this.db.prepare("SELECT * FROM batches WHERE batch_id = ?").get(batchId) as Row,
@@ -755,6 +796,7 @@ export class RunStore {
              AND NOT EXISTS (
                SELECT 1 FROM runs r2
                WHERE r2.profile_id = r.profile_id AND r2.run_id != r.run_id
+                 AND r2.isolated_branch = 0 AND r.isolated_branch = 0
                  AND r2.state IN ('preparing','running','collecting')
                  AND r2.lease_expires_at IS NOT NULL AND r2.lease_expires_at > ?
              )

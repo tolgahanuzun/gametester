@@ -80,7 +80,8 @@ describe("MCP stdio stdout contract", () => {
       const init = byId.get(1) as { result?: { serverInfo?: { name?: string } } };
       expect(init.result?.serverInfo?.name).toBe("gameplay-qa");
       const tools = byId.get(2) as { result?: { tools?: Array<{ name: string }> } };
-      expect(tools.result?.tools?.length).toBe(14);
+      expect(tools.result?.tools?.length).toBe(21);
+      expect(tools.result?.tools?.map((tool)=>tool.name)).toContain("query_run_map");
       expect(result.stderr).toContain("[gameplay-qa mcp]");
       // Give the child a moment to finish exiting after kill.
       await sleep(10);

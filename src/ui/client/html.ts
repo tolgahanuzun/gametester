@@ -162,6 +162,28 @@ export const UI_HTML = `<!doctype html>
 <label id="custom-time" hidden><span id="duration-label" data-i18n="nw.minutes">Minutes (1–180)</span>
 <input id="duration-minutes" type="number" min="1" max="180" step="1" value="15" required disabled></label>
 </div>
+<details id="learning-engine-field" hidden>
+<summary data-i18n="le.title">Learning Engine</summary>
+<small class="hint" data-i18n="le.hint">Use a private game map for the selected game and build. Normal exploration remains available.</small>
+<div class="pair">
+<label><span data-i18n="le.mode">Map usage</span><select id="learning-mode">
+<option value="" data-i18n="le.off">Off</option>
+<option value="assist" data-i18n="le.assist">Recommend moves to the model</option>
+<option value="auto" data-i18n="le.auto">Play guarded mapped moves</option>
+</select></label>
+<label><span data-i18n="le.branches">Isolated branches</span><select id="learning-branches"><option value="1">1</option><option value="2">2</option><option value="3">3</option></select></label>
+</div>
+<label><span data-i18n="le.checkpoint">Verified checkpoint run ID (optional)</span><input id="learning-checkpoint" maxlength="22" autocomplete="off"></label>
+<label class="inline"><input id="learning-source-map" type="checkbox"><span data-i18n="le.sourceMap">Use the supplied source-assisted map for this run</span></label>
+<small class="hint" data-i18n="le.sourceMapHint">Allows guidance from the imported map. Does not read game source or reveal hidden probes.</small>
+<label class="inline"><input id="learning-level-race" type="checkbox"><span data-i18n="le.levelRace">Finish the current mapped level</span></label>
+<label class="inline"><input id="learning-record" type="checkbox" checked><span data-i18n="le.record">Learn from completed sessions</span></label>
+<div class="pair">
+<label><span data-i18n="le.file">Private map JSON</span><input id="learning-map-file" type="file" accept=".json,application/json"></label>
+<div><button id="learning-map-import" class="text-action" type="button" data-i18n="le.import">Import</button> <button id="learning-map-status" class="text-action" type="button" data-i18n="le.status">Check active map</button></div>
+</div>
+<small id="learning-map-result" class="hint" role="status"></small>
+</details>
 <div class="budget-box">
 <h3 data-i18n="nw.budget">Budget summary</h3>
 <div id="budget-summary" class="budget-grid"></div>

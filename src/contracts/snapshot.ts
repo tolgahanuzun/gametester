@@ -1,3 +1,4 @@
+import type { FrozenIntelligence } from "../intelligence/runtime.js";
 import type { ThinkingLevel } from "./thinking.js";
 import type {
   Manifest,
@@ -96,6 +97,7 @@ export interface RunSnapshot {
   helperModelConfig?: FrozenModelConfig | null;
   gameGuide?: string | null;
   extraInstruction?: string | null;
+  intelligence?: FrozenIntelligence;
   createdAt: string;
 }
 

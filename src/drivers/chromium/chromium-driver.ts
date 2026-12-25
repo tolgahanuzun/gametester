@@ -44,6 +44,8 @@ export interface ChromiumDriverOptions {
   headless?: boolean;
   /** Optional local storageState JSON path to restore game progress on resume. */
   storageStatePath?: string;
+  checkpointStorage?: Array<{name:string;value:string}>;
+
   allowReload?: boolean;
   /** Encode a model-sized frame only when a vision model is expected (default true for direct driver use). */
   captureModelFrame?: boolean;
@@ -164,6 +166,9 @@ const DOM_SNAPSHOT_FN = (selector: string): DomSnapshot => {
     probe,
   };
 };
+
+import { BOARD_CAPTURE, type RenderedBoard } from "../../intelligence/runtime.js";
+import type { VisibleDom } from "../../intelligence/map/index.js";
 
 export class ChromiumDriver implements BrowserDriver {
   private browser: Browser | null = null;
@@ -290,7 +295,9 @@ export class ChromiumDriver implements BrowserDriver {
     });
     this.browser = browser;
 
-    let resumeStorageState: unknown = undefined;
+    let resumeStorageState: unknown = this.options.checkpointStorage ? {
+      cookies:[],origins:[{origin:new URL(target.url).origin,localStorage:this.options.checkpointStorage}],
+    } : undefined;
     if (typeof this.options.storageStatePath === "string" && fs.existsSync(this.options.storageStatePath)) {
       try {
         const raw = JSON.parse(fs.readFileSync(this.options.storageStatePath, "utf-8")) as {
@@ -659,6 +666,28 @@ export class ChromiumDriver implements BrowserDriver {
     };
     this.latestObservationId = observationId;
     return observation;
+  }
+
+  async enterCheckpointLevel(selector:string,signal?:AbortSignal):Promise<boolean> {
+    this.assertSafeLocation();
+    const button=this.requirePage().locator(selector);
+    if (await button.count()!==1 || !await button.isVisible() || !await button.isEnabled()) return false;
+    await raceAbort(button.click({timeout:3000}),signal);
+    return true;
+  }
+
+  async checkpointStorage(allowlist: readonly string[]) {
+    const ownOrigin=new URL(this.options.target.url).origin;
+    const state=await this.context?.storageState();
+    return (state?.origins.find((origin)=>origin.origin===ownOrigin)?.localStorage ?? [])
+      .filter((entry)=>allowlist.includes(entry.name))
+      .sort((a,b)=>a.name.localeCompare(b.name));
+  }
+
+  async visibleBoard(config: VisibleDom, observationId: string, assisted: boolean, signal?: AbortSignal): Promise<RenderedBoard | null> {
+    if (observationId !== this.latestObservationId) return null;
+    this.assertSafeLocation();
+    return raceAbort(this.requirePage().evaluate(BOARD_CAPTURE, { config, assisted }), signal);
   }
 
   async perform(action: Action, before: Observation, signal?: AbortSignal): Promise<void> {

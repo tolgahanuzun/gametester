@@ -98,6 +98,7 @@ const ActionResultEvent = z.object({
     .optional(),
   error: z.string().nullable().optional(),
   outcome: ActionOutcomeSchema.optional(),
+  mapGuard: z.enum(["passed","failed","unverified"]).optional(),
   guardObservationId: z.string().optional(),
   gameClockPausedMs: z.number().nonnegative().optional(),
 });

@@ -27,6 +27,13 @@ describe("MCP tool contract", () => {
       "run_test_plan",
       "export_run_route",
       "list_coverage_records",
+      "get_game_map_schema",
+      "import_game_map",
+      "get_game_map",
+      "query_run_map",
+      "get_learning_report",
+      "get_learning_batch",
+      "cancel_learning_batch",
     ]);
     for (const tool of TOOL_DEFINITIONS) {
       expect(tool.description.length).toBeGreaterThan(10);

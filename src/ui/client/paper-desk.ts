@@ -213,6 +213,18 @@ export const JS_PAPER_DESK = String.raw`
       var profile = deskProfile(project, r), done = isTerminal(r.state);
       var row = el('div', 'desk-device-row'), wrap = el('div', 'desk-device-copy'), caption = el('div', 'desk-device-caption');
       caption.append(el('strong', '', paperProfile(profile)), el('small', 'hint', profileDescription(profile)));
+      if (r.learningEngine) {
+        var branch=batch.learningBatch?.branches.find(function(item){return item.runId===r.runId;});
+        var won=batch.learningBatch?.winner?.runId===r.runId;
+        caption.appendChild(el('small','hint',t('le.branchLabel',{strategy:t('le.strategy.'+r.learningEngine.strategy),revision:r.learningEngine.revision})));
+        if (won) caption.appendChild(deskTag(t('le.verifiedWinner'),'success'));
+        if (branch?.nextCheckpointAvailable) {
+          caption.appendChild(paperButton(t('le.copyCheckpoint'),function(){
+            navigator.clipboard.writeText(r.runId).then(function(){deskNotice(t('le.checkpointCopied'),false);})
+              .catch(function(){deskNotice(r.runId,false);});
+          },'text-action'));
+        }
+      }
       if (r.clockMode === 'learning-paused') caption.appendChild(el('small', 'hint', t('paper.clockLearning')));
       wrap.append(caption, progressMeter(done ? 1 : 0, 1, paperProfile(profile) + ': ' + paperStatus(r.state)));
       var icon = el('span', 'mode-icon');
