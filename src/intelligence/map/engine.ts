@@ -667,7 +667,7 @@ export function planBoard(map: GameMap, state: BoardState, options: PlanBoardOpt
   }
   const { geometry, position } = validated;
   const strategy = options.strategy ?? "safe";
-  const searchMillis = numberWithin(options.maxMillis, 400, 2_000);
+  const searchMillis = numberWithin(options.maxMillis, 800, 2_000);
   const deadline = performance.now() + searchMillis;
   const maxStates = numberWithin(options.maxStates, 25_000, 50_000);
   const expired = () => performance.now() >= deadline;

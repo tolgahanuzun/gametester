@@ -611,10 +611,10 @@ export class IntelligenceSession {
       const failures = this.getLevelFailures(board.levelId);
       // Attempt-aware escalation ladder:
       // 0 failures -> auto-pilot
-      // 1 failure  -> only auto-execute a complete simulated clear (route_found)
-      // 2+ failures -> yield to primary LLM (assist mode) with helper escalation
-      if (failures >= 2) return null;
-      if (failures === 1 && this.lastPlanStatus !== "route_found") return null;
+      // 1+ failures -> allow auto-pilot ONLY when planBoard proves a complete
+      //                clear (`route_found`) avoiding all blocked dead ends;
+      //                otherwise yield to primary LLM (with helper escalation at 2+).
+      if (failures >= 1 && this.lastPlanStatus !== "route_found") return null;
     }
     let current = this.queue[0];
     let picked: Candidate | undefined;
