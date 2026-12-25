@@ -173,7 +173,7 @@ function narrowVisionLevels(levels: GameMap["levels"], observation: Observation)
   const all = levels.map(({ id, topology: { rows, cols } }) => ({ id, rows, cols }));
   const text = observation.textSummary ?? "";
   if (!text) return all;
-  const levelMatch = /\b(?:LEVEL|LVL|BÖLÜM)\s*0*(\d{1,4})\b/i.exec(text) ?? /\bL0*(\d{1,4})\b/.exec(text);
+  const levelMatch = /\b(?:LEVEL|LVL|BÖLÜM|BOLUM|SEVİYE|SEVIYE)\s*0*(\d{1,4})\b/i.exec(text) ?? /\bL0*(\d{1,4})\b/.exec(text);
   if (!levelMatch) return all;
   const num = Number(levelMatch[1]);
   if (!Number.isFinite(num) || num <= 0) return all;

@@ -398,14 +398,20 @@ export function listLegalActions(map: GameMap, state: BoardState): SemanticActio
 }
 
 function footprintKey(cells: readonly Cell[]): string {
+  if (cells.length === 1) return `${cells[0]![0]},${cells[0]![1]}`;
   return [...cells].sort((a, b) => a[0] - b[0] || a[1] - b[1]).map(cellKey).join(";");
 }
 
 function boardProjection(state: BoardState, includeIds: boolean): string {
-  return JSON.stringify(state.pieces.map((piece) => JSON.stringify([
-    ...(includeIds ? [piece.id, piece.shape ?? null] : []),
-    piece.color, piece.lock.status, footprintKey(piece.cells),
-  ])).sort());
+  const parts = new Array<string>(state.pieces.length);
+  for (let i = 0; i < state.pieces.length; i++) {
+    const p = state.pieces[i]!;
+    parts[i] = includeIds
+      ? `${p.id}:${p.shape ?? ""}:${p.color}:${p.lock.status}:${footprintKey(p.cells)}`
+      : `${p.color}:${p.lock.status}:${footprintKey(p.cells)}`;
+  }
+  parts.sort();
+  return parts.join("|");
 }
 
 /** Stable board comparison ignores timers, fresh observation IDs and advisory-only inferred labels. */
@@ -659,7 +665,7 @@ export function planBoard(map: GameMap, state: BoardState, options: PlanBoardOpt
   }
   const { geometry, position } = validated;
   const strategy = options.strategy ?? "safe";
-  const searchMillis = numberWithin(options.maxMillis, 300, 2_000);
+  const searchMillis = numberWithin(options.maxMillis, 400, 2_000);
   const deadline = performance.now() + searchMillis;
   const maxStates = numberWithin(options.maxStates, 25_000, 50_000);
   const expired = () => performance.now() >= deadline;
@@ -711,12 +717,12 @@ export function planBoard(map: GameMap, state: BoardState, options: PlanBoardOpt
         transition: { action, effect, next },
         depth: node.depth + 1,
         cost,
-        // In safe strategy, prioritize actually clearing cells off the board (exits)
-        // over merging, because merging lowers pieces.length without reducing occupied
-        // cells and often reduces mobility on complex levels. Keep creative exploring merges.
+        // In safe strategy, use a weighted exit-first A* heuristic so exiting
+        // cells and reducing piece count strongly beat aimless sliding on larger
+        // boards (7x8+ with 10+ pieces). Keep creative exploring merges.
         priority: strategy === "creative"
           ? cost + next.pieces.length * 1.3
-          : cost + cellsLeft * 0.65 + next.pieces.length * 0.35,
+          : cost + cellsLeft * 2.5 + next.pieces.length * 1.5,
         order: ++order,
       };
       if (node === root) fallback.push(child);
