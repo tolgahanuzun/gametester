@@ -108,6 +108,7 @@ export interface PolicyDecision {
   advisoryOnly?: boolean;
   mapCandidateId?: string;
   boardObservation?: unknown;
+  screenEvent?: "deadlock" | "level_failed" | "out_of_lives" | "side_mode" | "level_complete";
 }
 
 export interface PolicyContext {

@@ -169,11 +169,16 @@ export class ExplorePolicy implements PlayPolicy {
     }
 
     const mode: ObservationMode = this.observationMode ?? ctx.observationMode ?? "visual-only";
-    const escalate = !!this.options.helper && this.primarySinceHelper >= 6 &&
-      (this.badDecisions >= 2 || this.consecutiveWaits >= 3 || recoveryHint !== null);
+    const helperRequestedByMap = ctx.mapAdvisory?.helperRecommended === true;
+    const escalate = !!this.options.helper && (
+      helperRequestedByMap ||
+      (this.primarySinceHelper >= 6 && (this.badDecisions >= 2 || this.consecutiveWaits >= 3 || recoveryHint !== null))
+    );
     const model = escalate ? this.options.helper! : this.options.provider;
-    const reason = (this.badDecisions >= 2 ? this.recentReason : undefined) ??
-      (this.consecutiveWaits >= 3 ? "repeated_wait" : recoveryHint ? "visual_stagnation" : undefined);
+    const reason = helperRequestedByMap
+      ? "repeated_level_failure"
+      : (this.badDecisions >= 2 ? this.recentReason : undefined) ??
+        (this.consecutiveWaits >= 3 ? "repeated_wait" : recoveryHint ? "visual_stagnation" : undefined);
     const preferFull = this.forceFullFrame || escalate;
     this.forceFullFrame = false;
     const screenshotDataUrl = model.wantsImage ? this.readScreenshotDataUrl(ctx, preferFull) : null;
@@ -291,7 +296,37 @@ export class ExplorePolicy implements PlayPolicy {
     }
     for (const key of ["learnedMechanics", "levelStrategy"] as const) {
       const value = decision.memoryUpdate?.[key];
-      if (typeof value === "string" && value.trim()) ctx.memory[key] = value.slice(0, key === "learnedMechanics" ? 4000 : 2000);
+      if (typeof value === "string" && value.trim()) {
+        const trimmed = value.trim();
+        if (key === "learnedMechanics") {
+          const existing = (ctx.memory.learnedMechanics ?? "").trim();
+          const lines = existing ? existing.split("\n").map((l) => l.trim()).filter(Boolean) : [];
+          const wordSet = (s: string) => new Set(s.toLowerCase().replace(/[^a-z0-9]+/g, " ").split(" ").filter((w) => w.length >= 3));
+          const candidateWords = wordSet(trimmed);
+          const isNearDuplicate = lines.some((line) => {
+            if (line === trimmed || line.includes(trimmed)) return true;
+            if (candidateWords.size < 4) return false;
+            const lw = wordSet(line);
+            if (lw.size < 4) return false;
+            let overlap = 0;
+            for (const w of candidateWords) if (lw.has(w)) overlap++;
+            const union = candidateWords.size + lw.size - overlap;
+            return union > 0 && overlap / union >= 0.72;
+          });
+          if (!isNearDuplicate) {
+            lines.push(trimmed);
+          }
+          // Keep the newest accumulated unique mechanics up to 16,000 chars.
+          let merged = lines.join("\n");
+          while (merged.length > 16_000 && lines.length > 1) {
+            lines.shift();
+            merged = lines.join("\n");
+          }
+          ctx.memory.learnedMechanics = merged.slice(0, 16_000);
+        } else {
+          ctx.memory[key] = trimmed.slice(0, 8_000);
+        }
+      }
     }
     // Pre-action model hypothesis, never a host-verified outcome.
     const progress = decision.memoryUpdate?.levelProgress;
@@ -306,6 +341,7 @@ export class ExplorePolicy implements PlayPolicy {
       return {
         plan: [], source: "explore", mapCandidateId: decision.mapCandidateId,
         modelUsage: usage, modelRole:"primary", decisionOutcome:"action",
+        ...(decision.screenEvent ? { screenEvent: decision.screenEvent } : {}),
         ...(baseFindings.length ? { findings: baseFindings } : {}),
       };
     }
@@ -423,6 +459,7 @@ export class ExplorePolicy implements PlayPolicy {
       note: withLimitationNote(rejected.length > 0 ? rejected.join(",") : decision.note),
       source: "explore",
       confidence: decision.confidence,
+      ...(decision.screenEvent ? { screenEvent: decision.screenEvent } : {}),
       ...(findings.length > 0 ? { findings } : {}),
       modelUsage: usage,
       ...attribution,

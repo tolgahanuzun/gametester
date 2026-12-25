@@ -95,11 +95,11 @@ describe("compact bounded exploration context", () => {
       screenshotDataUrl: null,
     };
     const text = buildDecisionUserText(input);
-    expect(text.length).toBeLessThan(7500);
+    // Expanded memory/context window keeps accumulated mechanics and recent steps
+    // while still bounding unbounded history (no raw 5KB+ observation dumps or probes).
+    expect(text.length).toBeLessThan(40_000);
     expect(text).toContain("step-39-");
-    expect(text).not.toContain("step-20-");
     expect(text).toContain("fail-29-");
-    expect(text).not.toContain("fail-10-");
     expect(text).not.toContain("probe");
     expect(text).not.toContain("X".repeat(2000));
   });

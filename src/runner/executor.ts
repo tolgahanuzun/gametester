@@ -1,7 +1,8 @@
 import { saveMapAdvisory } from "../intelligence/latest.js";
+import { scanCanvasBoard } from "../intelligence/canvas-scanner.js";
 import { checkpointFingerprint, writeCheckpoint } from "../intelligence/checkpoint.js";
 import { IntelligenceSession, boardFingerprint, experienceBoard, materializeBoard, type MappedAction } from "../intelligence/runtime.js";
-import { LearningStore, type ActionExperience } from "../intelligence/learning/index.js";
+import { LearningStore, extractTacticSignals, type ActionExperience } from "../intelligence/learning/index.js";
 import { governModel } from "../intelligence/model-slots.js";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -517,7 +518,7 @@ export async function executeRun(input: ExecuteRunInput): Promise<ExecuteRunResu
       const restored = JSON.parse(fs.readFileSync(path.join(prevRunDir, "memory.json"), "utf-8")) as Partial<PolicyMemory>;
       // A resumed browser can start in a different scene. Restore general model
       // hypotheses, not old coordinates or old level/progress assertions.
-      if (typeof restored.learnedMechanics === "string") memory.learnedMechanics = restored.learnedMechanics.slice(0, 4000);
+      if (typeof restored.learnedMechanics === "string") memory.learnedMechanics = restored.learnedMechanics.slice(0, 16_000);
       if (scenario.mode !== "explore") {
         for (const key of ["levelStrategy", "levelProgress"] as const) if (typeof restored[key] === "string") memory[key] = restored[key]!.slice(0, 5000);
         memory.lastSteps = Array.isArray(restored.lastSteps) ? restored.lastSteps.filter((s): s is string => typeof s === "string").slice(-20) : memory.lastSteps;
@@ -722,19 +723,32 @@ export async function executeRun(input: ExecuteRunInput): Promise<ExecuteRunResu
   let knowledge: LearningStore|null=null;
   let learningError=false;
   if (intelligence?.config.learn) {
-    try { knowledge=new LearningStore(dataDir); } catch { learningError=true; }
+    try {
+      knowledge = new LearningStore(dataDir);
+      intelligence.setTactics(knowledge.listTactics(intelligence.config.scope));
+    } catch { learningError=true; }
   }
-  let pendingVision: {record:ActionExperience, afterId:string|null}|null=null;
+  let pendingVision: { record: ActionExperience; afterId: string | null; semantic?: MappedAction["semanticGuard"] } | null = null;
   const persistMapExperience=(record:ActionExperience)=>{
     if (!knowledge||!intelligence) return;
     try { knowledge.record(intelligence.config.scope,record); } catch { learningError=true; }
   };
-  const finishVisionExperience=(fresh?: NonNullable<IntelligenceSession["currentBoard"]>|null)=>{
+  const finishVisionExperience = (fresh?: NonNullable<IntelligenceSession["currentBoard"]> | null, fromScanner = false) => {
     const pending=pendingVision;
     pendingVision=null;
     if (!pending||!intelligence) return;
-    if (fresh?.observationId===pending.afterId && fresh.levelId===pending.record.before.levelId)
+    if (fresh?.observationId===pending.afterId && fresh.levelId===pending.record.before.levelId) {
       pending.record.after=experienceBoard(intelligence.config.map,fresh);
+      // Only reconcile against an independent pixel scanner board, never a model-supplied board.
+      // reconcileCanvas() updates verification counters without double-counting mappedActions.
+      if (fromScanner && pending.semantic && pending.record.dispatched) {
+        const reconciled = intelligence.reconcileCanvas(pending.semantic, fresh, true);
+        if (reconciled === "passed") {
+          pending.record.guard = "passed";
+          pending.record.outcome = "observed_change";
+        }
+      }
+    }
     persistMapExperience(pending.record);
   };
   let lastMapObservation: string | null = null;
@@ -1295,6 +1309,39 @@ export async function executeRun(input: ExecuteRunInput): Promise<ExecuteRunResu
       if (!policy || !currentObs) break;
 
       const mappedBoard = await readMapBoard(currentObs);
+      if (
+        !mappedBoard &&
+        intelligence?.config.mode === "auto" &&
+        intelligence.mode === "source-assisted" &&
+        !intelligence.currentBoard
+      ) {
+        try {
+          const canvasEl = await driver.locatorBox?.("#game-canvas");
+          if (canvasEl) {
+            const fullPngPath = currentObs.fullPngRelPath ? path.join(runDir, currentObs.fullPngRelPath) : null;
+            const pngBuffer =
+              fullPngPath && fs.existsSync(fullPngPath)
+                ? fs.readFileSync(fullPngPath)
+                : await driver.capturePng?.();
+            if (pngBuffer) {
+              const piecesMatch = /\bPieces\s+(\d+)\b/i.exec(currentObs.textSummary ?? "");
+              const expectedPieces = piecesMatch ? Number(piecesMatch[1]) : null;
+              const scanned = scanCanvasBoard(
+                pngBuffer,
+                canvasEl,
+                intelligence.config.map,
+                currentObs,
+                expectedPieces,
+              );
+              if (scanned && intelligence.acceptVisionBoard(currentObs, scanned)) {
+                finishVisionExperience(intelligence.currentBoard, true);
+              }
+            }
+          }
+        } catch {
+          // Canvas scanning is best-effort; fall back to normal visual play on any error.
+        }
+      }
       // Visible map completion may prompt an independent scenario check;
       // the map prediction itself can never be a terminal verifier.
       const terminal = scenario.terminalPostcondition;
@@ -1304,6 +1351,14 @@ export async function executeRun(input: ExecuteRunInput): Promise<ExecuteRunResu
         if (verified.ok) { stopReason = "goal_completed"; break; }
       }
       const mapAdvisory = intelligence?.query(currentObs);
+      if (intelligence && knowledge && intelligence.config.learn) {
+        for (const sig of intelligence.drainPendingDeadEndSignals()) {
+          try {
+            const saved = knowledge.recordTactic(intelligence.config.scope, runId, sig);
+            intelligence.upsertTactic(saved);
+          } catch { learningError = true; }
+        }
+      }
       if (mapAdvisory) {
         try { saveMapAdvisory(dataDir,runId,mapAdvisory); } catch { learningError=true; }
       }
@@ -1373,6 +1428,7 @@ export async function executeRun(input: ExecuteRunInput): Promise<ExecuteRunResu
           const pauseStarted = performance.now();
           try {
             decision = await policy.decide(ctx, abortController.signal);
+            intelligence?.recordModelDecision();
           } finally {
             // Even model failure or cancellation must release the mock clock.
             // If resume fails, do not dispatch any more inputs.
@@ -1384,6 +1440,7 @@ export async function executeRun(input: ExecuteRunInput): Promise<ExecuteRunResu
           }
         } else {
           decision = await policy.decide(ctx, abortController.signal);
+          intelligence?.recordModelDecision();
         }
       } catch (err) {
         if (isAbortError(err) || abortController.signal.aborted) {
@@ -1415,6 +1472,14 @@ export async function executeRun(input: ExecuteRunInput): Promise<ExecuteRunResu
         if (picked) decision={...decision,plan:picked.plan,done:false,source:"intelligence",decisionOutcome:"action"};
       }
       finishVisionExperience();
+      if (decision.modelRole === "helper" && intelligence) {
+        intelligence.markHelperConsulted(intelligence.currentBoard?.levelId);
+      }
+      if (intelligence && decision.screenEvent === "deadlock") {
+        // Model-only deadlock claims stay as in-run recovery hints / escalation triggers;
+        // do NOT persist a durable hard-prune without independent host/DOM failure evidence.
+        intelligence.noteModelDeadlockClaim(currentObs.observationId);
+      }
       if (decision.mapCandidateId && intelligence) {
         const selected = intelligence.planned(currentObs,decision.mapCandidateId);
         // An unusable binding may not produce an empty-plan terminal shortcut.
@@ -1766,7 +1831,7 @@ export async function executeRun(input: ExecuteRunInput): Promise<ExecuteRunResu
             artifactRefs:[beforeObs.screenshotRelPath,afterObs?.screenshotRelPath].filter((x):x is string=>typeof x==="string"),
             inputRevision:intelligence.config.knowledge.revision,
           };
-          if (semantic.before.confidence==="inferred" && dispatched) pendingVision={record,afterId:afterObs?.observationId??null};
+          if (semantic.before.confidence==="inferred" && dispatched) pendingVision={record,afterId:afterObs?.observationId??null,semantic};
           else persistMapExperience(record);
         }
 
@@ -1775,6 +1840,26 @@ export async function executeRun(input: ExecuteRunInput): Promise<ExecuteRunResu
           action: planned.spec, dispatched, before: beforeObs, after: afterObs,
           guard: planned.postcondition, result: pcResult, ...pixelEvidence,
         });
+        if (intelligence && semantic) {
+          intelligence.recordOutcome(semantic, outcome);
+          if (knowledge && intelligence.config.learn) {
+            try {
+              const signals = extractTacticSignals({
+                boardFingerprint: boardFingerprint(semantic.before),
+                action: semantic.action,
+                before: experienceBoard(intelligence.config.map, semantic.before),
+                expected: experienceBoard(intelligence.config.map, semantic.expected),
+                outcome,
+                dispatched,
+                verified: mappedGuard === "passed",
+              });
+              for (const sig of signals) {
+                const saved = knowledge.recordTactic(intelligence.config.scope, runId, sig);
+                intelligence.upsertTactic(saved);
+              }
+            } catch { learningError = true; }
+          }
+        }
         timeline.append({
           type: "action.result",
           actionId,

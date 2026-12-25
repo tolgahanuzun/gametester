@@ -235,6 +235,27 @@ export class ChromiumDriver implements BrowserDriver {
     return this.lastObserveTiming;
   }
 
+  /** Bounding box of a visible element in CSS pixels (best-effort, returns null if missing). */
+  async locatorBox(selector: string): Promise<{ x: number; y: number; width: number; height: number } | null> {
+    if (!this.page) return null;
+    try {
+      const box = await this.page.locator(selector).first().boundingBox({ timeout: 500 });
+      return box && box.width > 0 && box.height > 0 ? box : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** Capture the current viewport as a lossless PNG buffer in CSS-pixel geometry. */
+  async capturePng(): Promise<Buffer | null> {
+    if (!this.page) return null;
+    try {
+      return await this.page.screenshot({ type: "png", scale: "css", timeout: 2000 });
+    } catch {
+      return null;
+    }
+  }
+
   /** Higher-quality same-frame recovery JPEG; computed only on demand. */
   getLatestRecoveryFrameDataUrl(maxBytes = 2_000_000): string | null {
     if (!this.latestFramePng) return null;
