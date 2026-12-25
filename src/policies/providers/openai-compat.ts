@@ -337,7 +337,7 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
 }
 
 export function extractJson(content: string): unknown {
-  let text = content.trim();
+  let text = content.replace(/<think>[\s\S]*?<\/think>/gi, "").trim();
   const fence = /^```(?:json)?\s*([\s\S]*?)```$/i.exec(text);
   if (fence) text = fence[1]!.trim();
   const start = text.indexOf("{");
@@ -357,9 +357,24 @@ export function parseModelOutput(content: string, allowReload: boolean): ModelDe
     rawJson !== null && typeof rawJson === "object" && !Array.isArray(rawJson)
       ? (rawJson as Record<string, unknown>)
       : null;
+  let sanitizedMemoryUpdate = rawObject?.memoryUpdate;
+  if (sanitizedMemoryUpdate && typeof sanitizedMemoryUpdate === "object" && !Array.isArray(sanitizedMemoryUpdate)) {
+    const mu = sanitizedMemoryUpdate as Record<string, unknown>;
+    const cleanMu: Record<string, string> = {};
+    for (const k of ["learnedMechanics", "levelStrategy", "levelProgress"] as const) {
+      if (typeof mu[k] === "string") cleanMu[k] = (mu[k] as string).slice(0, 5000);
+    }
+    sanitizedMemoryUpdate = cleanMu;
+  }
   const parsedInput = rawObject
     ? {
         ...rawObject,
+        ...(Array.isArray(rawObject.plan) ? { plan: rawObject.plan.slice(0, 3) } : {}),
+        ...(typeof rawObject.note === "string" ? { note: rawObject.note.slice(0, 400) } : {}),
+        ...(typeof rawObject.confidence === "number" && Number.isFinite(rawObject.confidence)
+          ? { confidence: Math.max(0, Math.min(1, rawObject.confidence)) }
+          : {}),
+        ...(sanitizedMemoryUpdate !== undefined ? { memoryUpdate: sanitizedMemoryUpdate } : {}),
         proposedFindings: sanitizeProposedFindings(rawObject.proposedFindings),
       }
     : rawJson;
@@ -523,6 +538,7 @@ export class OpenAICompatProvider implements ModelProvider {
       temperature: 0,
       messages: history,
       ...thinkingRequest(this.options.baseUrl, this.options.thinkingLevel),
+      ...(/deepseek/i.test(this.options.model) ? { response_format: { type: "json_object" } } : {}),
       ...(costCapEnabled ? { max_tokens: maxOutputTokens } : {}),
     };
     const admissionCostUsd = costCapEnabled ? maxRequestCostUsd : undefined;
