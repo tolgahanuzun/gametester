@@ -468,9 +468,9 @@ export class OpenAICompatProvider implements ModelProvider {
   }
 
   async decide(input: BoundedObservationContext, signal?: AbortSignal): Promise<ModelDecision> {
-    const maxRetries = this.options.maxRetries ?? 2;
+    const maxRetries = this.options.maxRetries ?? 5;
     const timeoutMs = this.options.timeoutMs ?? 90000;
-    const maxRetryDelay = this.options.maxRetryDelayMs ?? 5000;
+    const maxRetryDelay = this.options.maxRetryDelayMs ?? 15000;
     const maxOutputTokens = this.options.maxOutputTokens ?? 2048;
     const costCapEnabled = this.options.costCapUsd !== undefined;
     const prices = {
@@ -614,7 +614,7 @@ export class OpenAICompatProvider implements ModelProvider {
         if (res.status === 429 || res.status >= 500) {
           settleOnce(null);
           const retryAfter = parseRetryAfter(res.headers.get("retry-after"));
-          const backoff = Math.min(maxRetryDelay, retryAfter ?? 400 * Math.pow(2, attempt));
+          const backoff = Math.min(maxRetryDelay, retryAfter ?? 1500 * Math.pow(2, attempt));
           lastError = new ProviderError(`Model endpoint returned ${res.status}`, {
             code: res.status === 429 ? "rate_limited" : "server_error",
             status: res.status,
