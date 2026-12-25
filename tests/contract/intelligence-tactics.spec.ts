@@ -299,4 +299,101 @@ describe("opening-fit dead-end merge guard and oscillation detector", () => {
     expect(advisory.status).toBe("guard_diverged");
     expect(advisory.lessons.some((l) => l.includes("LOOP DETECTED"))).toBe(true);
   });
+
+  it("emits CAMPAIGN GUARD hints on Daily Puzzle and Out of Lives dialogs", () => {
+    const map = makeOpeningMap();
+    const session = new IntelligenceSession(
+      {
+        map,
+        mapVersion: map.rulesetVersion,
+        sourcePath: "synthetic",
+        scope,
+        knowledge: { revision: 0, lessons: [] },
+        mode: "auto",
+        learn: true,
+        allowSourceMap: true,
+        strategy: "safe",
+        branches: 1,
+      },
+      "source-assisted",
+    );
+    const outOfLives = session.query({
+      observationId: "obs_lives",
+      viewportCss: { width: 800, height: 600 },
+      textSummary: "Out of Lives — Play Free Daily Puzzle",
+    } as unknown as Observation);
+    expect(outOfLives.lessons.some((l) => l.includes("CAMPAIGN GUARD") && l.includes("Daily Puzzle"))).toBe(true);
+
+    const daily = session.query({
+      observationId: "obs_daily",
+      viewportCss: { width: 800, height: 600 },
+      textSummary: "LEVEL ★ 0 5 1,143 seal",
+    } as unknown as Observation);
+    expect(daily.lessons.some((l) => l.includes("CAMPAIGN GUARD") && l.includes("LEVEL ★"))).toBe(true);
+  });
+
+  it("persists DEADLOCK MEMORY across reset within the same level", () => {
+    const map = makeOpeningMap();
+    const session = new IntelligenceSession(
+      {
+        map,
+        mapVersion: map.rulesetVersion,
+        sourcePath: "synthetic",
+        scope,
+        knowledge: { revision: 0, lessons: [] },
+        mode: "auto",
+        learn: true,
+        allowSourceMap: true,
+        strategy: "safe",
+        branches: 1,
+      },
+      "source-assisted",
+    );
+    const stateA: BoardState = {
+      observationId: "obs_a",
+      stateId: "obs_a",
+      mapVersion: map.rulesetVersion,
+      levelId: "L11",
+      attempt: 1,
+      phase: "playing",
+      confidence: "inferred",
+      pieces: [{ id: "p0", color: "yellow", cells: [[1, 1]], lock: { status: "none" } }],
+      counters: { pieces: 1 },
+      uncertainties: [],
+      calibration: {
+        observationId: "obs_a",
+        viewportCss: { width: 800, height: 600 },
+        boardRect: { x: 100, y: 100, width: 600, height: 500 },
+      },
+    };
+    const slideRight = { kind: "slide" as const, pieceId: "p0", direction: "right" as const, distanceCells: 1 };
+    const stateB: BoardState = {
+      ...stateA,
+      observationId: "obs_b",
+      stateId: "obs_b",
+      pieces: [{ id: "p0", color: "yellow", cells: [[1, 2]], lock: { status: "none" } }],
+      calibration: { ...stateA.calibration!, observationId: "obs_b" },
+    };
+    session.recordOutcome({ before: stateA, action: slideRight, expected: stateB }, { kind: "observed_change", visibleChanged: true });
+    // Deadlock dialog triggers dead-end memory for the preceding inferred move.
+    const deadlockObs = {
+      observationId: "obs_dl",
+      viewportCss: { width: 800, height: 600 },
+      textSummary: "No Way Out! Piece can't reach its gate",
+    } as unknown as Observation;
+    const dlAdv = session.query(deadlockObs);
+    expect(dlAdv.lessons.some((l) => l.includes("DEADLOCK DIALOG DETECTED"))).toBe(true);
+
+    // After Reset (scopeChanged), DEADLOCK MEMORY stays active for L11 and suppresses that action.
+    session.recordOutcome({ before: stateA, action: slideRight, expected: stateB }, { kind: "observed_change", visibleChanged: true, scopeChanged: true });
+    const obsReset = {
+      observationId: "obs_reset",
+      viewportCss: { width: 800, height: 600 },
+      textSummary: "LEVEL 11",
+    } as unknown as Observation;
+    expect(session.acceptVisionBoard(obsReset, { levelId: "L11", pieces: stateA.pieces, boardRect: stateA.calibration!.boardRect })).toBe(true);
+    const resetAdv = session.query(obsReset);
+    expect(resetAdv.lessons.some((l) => l.includes("DEADLOCK MEMORY on L11"))).toBe(true);
+    expect(resetAdv.candidates.every((c) => JSON.stringify(c.actions[0]) !== JSON.stringify(slideRight))).toBe(true);
+  });
 });

@@ -197,6 +197,10 @@ export class IntelligenceSession {
   private queue: SemanticAction[] = [];
   private suppressedFingerprint: string | null = null;
   private inferredSuppressedActions = new Set<string>();
+  private inferredDeadEndActions = new Set<string>();
+  private inferredRecentHistory: Array<{ levelId: string; fp: string; actionKey: string }> = [];
+  private inferredDeadlockLevel: string | null = null;
+  private lastDeadlockObservationId: string | null = null;
   private inferredNoEffectStreak = 0;
   private inferredSinceModelCall = 0;
   private inferredFallbackNeeded = false;
@@ -228,7 +232,10 @@ export class IntelligenceSession {
   }
 
   private resetInferredTracking(clearSuppressed = true) {
-    if (clearSuppressed) this.inferredSuppressedActions.clear();
+    if (clearSuppressed) {
+      this.inferredSuppressedActions.clear();
+      this.inferredRecentHistory = [];
+    }
     this.inferredNoEffectStreak = 0;
     this.inferredSinceModelCall = 0;
     this.inferredFallbackNeeded = false;
@@ -236,6 +243,19 @@ export class IntelligenceSession {
     this.inferredLastCellCount = null;
     this.inferredOscillationStreak = 0;
     this.inferredLoopDetected = false;
+  }
+
+  private rememberDeadlockFromRecentInferred(observationId: string) {
+    if (this.lastDeadlockObservationId === observationId) return;
+    this.lastDeadlockObservationId = observationId;
+    const tail = this.inferredRecentHistory.slice(-2);
+    for (const entry of tail) {
+      this.inferredDeadEndActions.add(entry.actionKey);
+      this.inferredDeadlockLevel = entry.levelId;
+    }
+    if (tail.length > 0) {
+      this.inferredFallbackNeeded = true;
+    }
   }
 
   recordModelDecision() {
@@ -266,6 +286,10 @@ export class IntelligenceSession {
     const visits = (this.inferredStateVisits.get(fp) ?? 0) + 1;
     this.inferredStateVisits.set(fp, visits);
     const actionKey = `${fp}|${JSON.stringify(guard.action)}`;
+    this.inferredRecentHistory.push({ levelId: guard.before.levelId, fp, actionKey });
+    if (this.inferredRecentHistory.length > 16) {
+      this.inferredRecentHistory.splice(0, this.inferredRecentHistory.length - 16);
+    }
     const noEffect = outcome.kind === "no_meaningful_change" || !outcome.visibleChanged;
     if (noEffect) {
       this.inferredNoEffectStreak++;
@@ -340,15 +364,32 @@ export class IntelligenceSession {
     const base: MapAdvisory = { mapVersion, knowledgeRevision: knowledge.revision, observationId: observation.observationId, status: "unknown", candidates: [], lessons: [] };
     const board = this.board;
     const textSummary = observation.textSummary ?? "";
-    const deadlockHints = /\b(no way out|can't reach its gate|stuck piece|deadlock)\b/i.test(textSummary)
+    const isDeadlockDialog = /\b(no way out|can't reach its gate|stuck piece|deadlock)\b/i.test(textSummary);
+    if (isDeadlockDialog) {
+      this.rememberDeadlockFromRecentInferred(observation.observationId);
+    }
+    const deadlockHints = isDeadlockDialog
       ? [
           "DEADLOCK DIALOG DETECTED: Do NOT close the dialog to stay on an unsolvable board. " +
           "Use Undo, Split Piece (if a ticket is available), or Replay/Reset to recover cleanly.",
         ]
       : [];
+    const campaignHints: string[] = [];
+    if (/\b(?:daily puzzle|play free daily|obsidian friday)\b|\blevel\s*★/i.test(textSummary)) {
+      campaignHints.push(
+        "CAMPAIGN GUARD: Do NOT enter or stay in Daily Puzzle / special bonus levels (LEVEL ★). " +
+        "Stay on main campaign levels; if currently inside a Daily Puzzle, exit back to the main menu/campaign.",
+      );
+    } else if (/\bout of lives\b/i.test(textSummary)) {
+      campaignHints.push(
+        "CAMPAIGN GUARD: Out of Lives dialog detected. Do NOT tap 'Play Free Daily Puzzle'. " +
+        "Prefer '+1 Life' / 'Full Refill' (if coins allow) or return to Main Menu.",
+      );
+    }
     if (!board || board.observationId !== observation.observationId || board.phase !== "playing") {
       this.counters.visualFallbacks++;
-      if (deadlockHints.length) base.lessons = deadlockHints;
+      const earlyHints = [...deadlockHints, ...campaignHints];
+      if (earlyHints.length) base.lessons = earlyHints;
       // A visual-only VLM must not be gifted a hidden level map. An explicit
       // source-assisted canvas run can use the schema for current-frame reading.
       return this.mode === "visual-only" || this.config.mode!=="auto" ? base : { ...base, vision: {
@@ -359,6 +400,12 @@ export class IntelligenceSession {
     const levelDef = map.levels.find((v) => v.id === board.levelId);
     const gateRules = levelDef ? describeGateRequirements(levelDef) : [];
     const tacticHints = describeTopTactics(this.tactics, board.levelId, 40);
+    const deadEndMemoryHints = this.inferredDeadlockLevel === board.levelId
+      ? [
+          `DEADLOCK MEMORY on ${board.levelId}: a previous inferred move sequence led to a deadlock / "No Way Out!". ` +
+          `Those dead-end moves are suppressed; choose an alternative move order or keep pieces smaller.`,
+        ]
+      : [];
     const loopHints = this.inferredLoopDetected
       ? [
           `LOOP DETECTED on ${board.levelId}: repeated sliding returned to the same board state without clearing any cells. ` +
@@ -366,7 +413,7 @@ export class IntelligenceSession {
           `or no valid exit exists, use Undo or Free Reset to restart cleanly.`,
         ]
       : [];
-    base.lessons = [...new Set([...deadlockHints, ...loopHints, ...gateRules, ...verifiedLessons, ...tacticHints])];
+    base.lessons = [...new Set([...deadlockHints, ...campaignHints, ...deadEndMemoryHints, ...loopHints, ...gateRules, ...verifiedLessons, ...tacticHints])];
     if (board.confidence==="observed" && boardFingerprint(board) === this.suppressedFingerprint) return { ...base, status: "guard_diverged" };
     if (board.confidence==="inferred" && this.inferredFallbackNeeded) {
       this.counters.visualFallbacks++;
@@ -400,7 +447,10 @@ export class IntelligenceSession {
     const original = result.candidates.flatMap((candidate, i) => {
       const first = candidate.actions[0];
       if (!first || !calibration || !toBrowserAction(map,board,first,calibration,{allowInferred:this.config.mode==="auto"})) return [];
-      if (fingerprint && this.inferredSuppressedActions.has(`${fingerprint}|${JSON.stringify(first)}`)) return [];
+      if (fingerprint) {
+        const key = `${fingerprint}|${JSON.stringify(first)}`;
+        if (this.inferredSuppressedActions.has(key) || this.inferredDeadEndActions.has(key)) return [];
+      }
       const expected = validateSemanticAction(map, board, first);
       const score = first && expected ? scoreLearnedAction(knowledge,{
         mode: this.mode, action: first, before: experienceBoard(map,board), expected: experienceBoard(map,expected),
