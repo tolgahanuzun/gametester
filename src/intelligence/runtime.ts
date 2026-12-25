@@ -3,8 +3,11 @@ import { z } from "zod";
 import type { Observation } from "../contracts/observation.js";
 import type { Scenario } from "../contracts/manifest.js";
 import type { PlannedAction, PolicyDecision } from "../policies/policy.js";
-import { applicableLessons, describeLesson, scoreLearnedAction, type ExperienceBoard, type KnowledgeSnapshot, type LearningScope } from "./learning/index.js";
-import { listLegalExits, matchesPredictedBoard, parseBoardState, pieceShape, planBoard, resolveCalibration, toBrowserAction, validateSemanticAction, type BoardState, type GameMap, type SemanticAction, type VisibleDom } from "./map/index.js";
+import {
+  applicableLessons, describeLesson, describeTopTactics, scoreActionWithTactics, scoreLearnedAction,
+  type ExperienceBoard, type KnowledgeSnapshot, type LearningScope, type TacticRecord,
+} from "./learning/index.js";
+import { describeGateRequirements, listLegalExits, matchesPredictedBoard, parseBoardState, pieceShape, planBoard, resolveCalibration, toBrowserAction, validateSemanticAction, type BoardState, type GameMap, type SemanticAction, type VisibleDom } from "./map/index.js";
 import type { VersionedGameMap } from "./registry.js";
 
 export const IntelligenceOptionsSchema = z.object({
@@ -181,6 +184,9 @@ function narrowVisionLevels(levels: GameMap["levels"], observation: Observation)
   return target.length > 0 ? target : all;
 }
 
+const MAX_INFERRED_NO_EFFECT_STREAK = 2;
+const MAX_INFERRED_WITHOUT_MODEL = 8;
+
 export class IntelligenceSession {
   readonly counters = { mapLookups: 0, mappedActions: 0, verifiedTransitions: 0, guardMisses: 0, learnedReorders: 0, visualFallbacks: 0, inferredActions:0 };
   lastVisionBoardRejection: string | null = null;
@@ -188,14 +194,66 @@ export class IntelligenceSession {
   private candidates: Candidate[] = [];
   private queue: SemanticAction[] = [];
   private suppressedFingerprint: string | null = null;
+  private inferredSuppressedActions = new Set<string>();
+  private inferredNoEffectStreak = 0;
+  private inferredSinceModelCall = 0;
+  private inferredFallbackNeeded = false;
   private attempt = 1;
   private lastLevel: string | null = null;
   private lastPhase: RenderedBoard["phase"] | null = null;
+  private tactics: TacticRecord[] = [];
 
-  constructor(readonly config: FrozenIntelligence, readonly observationMode: Scenario["observationMode"]) {}
+  constructor(readonly config: FrozenIntelligence, readonly observationMode: Scenario["observationMode"], initialTactics: readonly TacticRecord[] = []) {
+    this.tactics = [...initialTactics];
+  }
   get mode() { return this.observationMode === "visual-only" && !this.config.allowSourceMap ? "visual-only" : "source-assisted"; }
   get currentBoard() { return this.board; }
-  invalidate() { this.queue=[];this.candidates=[];this.board=null; }
+  setTactics(tactics: readonly TacticRecord[]) { this.tactics = [...tactics]; }
+  upsertTactic(record: TacticRecord) {
+    const idx = this.tactics.findIndex((t) => t.id === record.id);
+    if (idx >= 0) this.tactics[idx] = record;
+    else this.tactics.push(record);
+  }
+  invalidate() {
+    this.queue = [];
+    this.candidates = [];
+    this.board = null;
+    this.inferredFallbackNeeded = false;
+  }
+
+  recordModelDecision() {
+    this.inferredSinceModelCall = 0;
+    this.inferredNoEffectStreak = 0;
+    this.inferredFallbackNeeded = false;
+  }
+
+  recordOutcome(
+    guard: SemanticGuard,
+    outcome: { kind: string; boardPixelRatio?: number | null; visibleChanged: boolean; scopeChanged?: boolean },
+  ) {
+    if (outcome.scopeChanged) {
+      this.inferredSuppressedActions.clear();
+      this.inferredNoEffectStreak = 0;
+      this.inferredSinceModelCall = 0;
+      this.inferredFallbackNeeded = false;
+      return;
+    }
+    if (guard.before.confidence === "observed") return;
+    this.inferredSinceModelCall++;
+    const noEffect = outcome.kind === "no_meaningful_change" || !outcome.visibleChanged;
+    if (noEffect) {
+      this.inferredNoEffectStreak++;
+      this.inferredSuppressedActions.add(`${boardFingerprint(guard.before)}|${JSON.stringify(guard.action)}`);
+      if (this.inferredNoEffectStreak >= MAX_INFERRED_NO_EFFECT_STREAK) {
+        this.inferredFallbackNeeded = true;
+      }
+    } else {
+      this.inferredNoEffectStreak = 0;
+    }
+    if (this.inferredSinceModelCall >= MAX_INFERRED_WITHOUT_MODEL) {
+      this.inferredFallbackNeeded = true;
+    }
+  }
 
   observe(observation: Observation, raw: RenderedBoard | null, expected?: BoardState) {
     if (raw?.level && this.lastLevel !== null && (raw.level !== this.lastLevel ||
@@ -203,6 +261,10 @@ export class IntelligenceSession {
       this.attempt++;
       this.queue = [];
       this.suppressedFingerprint = null;
+      this.inferredSuppressedActions.clear();
+      this.inferredNoEffectStreak = 0;
+      this.inferredSinceModelCall = 0;
+      this.inferredFallbackNeeded = false;
     }
     if (raw?.level) { this.lastLevel = raw.level; this.lastPhase = raw.phase; }
     this.board = materializeBoard(this.config, observation, raw, this.attempt, expected ?? this.board);
@@ -251,21 +313,45 @@ export class IntelligenceSession {
         levels: narrowVisionLevels(map.levels, observation), controls: map.controls,
       } };
     }
-    base.lessons = applicableLessons(knowledge, { mode: this.mode, board: experienceBoard(map,board) }).map(describeLesson);
+    const verifiedLessons = applicableLessons(knowledge, { mode: this.mode, board: experienceBoard(map,board) }).map(describeLesson);
+    const levelDef = map.levels.find((v) => v.id === board.levelId);
+    const gateRules = levelDef ? describeGateRequirements(levelDef) : [];
+    const tacticHints = describeTopTactics(this.tactics, board.levelId, 8);
+    base.lessons = [...new Set([...gateRules, ...verifiedLessons, ...tacticHints])];
     if (board.confidence==="observed" && boardFingerprint(board) === this.suppressedFingerprint) return { ...base, status: "guard_diverged" };
+    if (board.confidence==="inferred" && this.inferredFallbackNeeded) {
+      this.counters.visualFallbacks++;
+      return { ...base, status: "guard_diverged" };
+    }
     if (this.queue.length) return { ...base, status: "guarded_route_continuation" };
-    const scoreAction = (action:SemanticAction,before:BoardState,expected:BoardState) => scoreLearnedAction(knowledge,{
-      mode:this.mode,action,before:experienceBoard(map,before),expected:experienceBoard(map,expected),
-    });
+    const scoreAction = (action:SemanticAction,before:BoardState,expected:BoardState) => {
+      const beforeExp = experienceBoard(map, before);
+      const expectedExp = experienceBoard(map, expected);
+      const lessonScore = knowledge.lessons.length
+        ? scoreLearnedAction(knowledge, { mode: this.mode, action, before: beforeExp, expected: expectedExp })
+        : 0;
+      const tacticScore = this.tactics.length
+        ? scoreActionWithTactics(this.tactics, {
+            levelId: before.levelId,
+            boardFingerprint: boardFingerprint(before),
+            action,
+            before: beforeExp,
+            expected: expectedExp,
+          })
+        : 0;
+      return lessonScore + tacticScore;
+    };
     const result = planBoard(map, board, { strategy: strategy === "creative" ? "creative" : "safe",
-      ...(strategy !== "creative" && knowledge.lessons.length ? {scoreAction} : {}) });
+      ...(strategy !== "creative" && (knowledge.lessons.length || this.tactics.length) ? {scoreAction} : {}) });
     this.counters.mapLookups++;
     base.status = result.status;
     const level=map.levels.find((v)=>v.id===board.levelId);
     const calibration=board.calibration??(level?resolveCalibration(level,observation):null);
+    const fingerprint = board.confidence === "inferred" ? boardFingerprint(board) : null;
     const original = result.candidates.flatMap((candidate, i) => {
       const first = candidate.actions[0];
       if (!first || !calibration || !toBrowserAction(map,board,first,calibration,{allowInferred:this.config.mode==="auto"})) return [];
+      if (fingerprint && this.inferredSuppressedActions.has(`${fingerprint}|${JSON.stringify(first)}`)) return [];
       const expected = validateSemanticAction(map, board, first);
       const score = first && expected ? scoreLearnedAction(knowledge,{
         mode: this.mode, action: first, before: experienceBoard(map,board), expected: experienceBoard(map,expected),
@@ -275,13 +361,21 @@ export class IntelligenceSession {
     this.candidates = strategy === "creative" ? original : [...original].sort((a,b)=>b.score-a.score);
     if (original[0] && this.candidates[0]?.id !== original[0].id) this.counters.learnedReorders++;
     base.candidates = this.candidates.map(({ id,reason,actions })=>({id,reason,actions}));
-    if (!base.candidates.length && result.candidates.length) base.status="unprojectable";
+    if (!base.candidates.length && result.candidates.length) {
+      if (fingerprint) {
+        this.counters.visualFallbacks++;
+        base.status = "guard_diverged";
+      } else {
+        base.status = "unprojectable";
+      }
+    }
     return base;
   }
 
   planned(observation: Observation, candidateId?: string): PolicyDecision | null {
     const board = this.board;
     if (!board || board.observationId !== observation.observationId) return null;
+    if (board.confidence === "inferred" && this.inferredFallbackNeeded && typeof candidateId !== "string") return null;
     let current = this.queue[0];
     let picked: Candidate | undefined;
     if (!current) {

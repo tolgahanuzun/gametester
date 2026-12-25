@@ -7,6 +7,7 @@ import {
   type LearningScope, type LearningTerminal,
 } from "./contracts.js";
 import { extractLessons, mergeLessons } from "./lessons.js";
+import { computeTacticConfidence, computeTacticId, type TacticRecord, type TacticSignal } from "./tactics.js";
 
 function scopeKey(scope: LearningScope): string {
   const { projectId, buildDigest, mapVersion } = LearningScopeSchema.parse(scope);
@@ -68,6 +69,21 @@ export class LearningStore {
           CREATE TABLE IF NOT EXISTS learning_heads (
             scope_key TEXT PRIMARY KEY, revision INTEGER NOT NULL
           );
+          CREATE TABLE IF NOT EXISTS learning_tactics (
+            id TEXT PRIMARY KEY,
+            scope_key TEXT NOT NULL,
+            level_key TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            signature TEXT NOT NULL,
+            rule_json TEXT NOT NULL,
+            description TEXT NOT NULL,
+            success_count INTEGER NOT NULL DEFAULT 0,
+            fail_count INTEGER NOT NULL DEFAULT 0,
+            confidence REAL NOT NULL DEFAULT 0.5,
+            last_run_id TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+          );
+          CREATE INDEX IF NOT EXISTS learning_tactics_scope ON learning_tactics(scope_key, level_key, confidence DESC);
           PRAGMA user_version=1;
         `);
       });
@@ -180,6 +196,78 @@ export class LearningStore {
     const branch = this.branch(runId, branchId);
     return branch?.scope_key === scopeKey(scope) && branch.report
       ? LearningReportSchema.parse(JSON.parse(branch.report)) : null;
+  }
+
+  /**
+   * Upsert a reusable algorithmic tactic into the persistent scope pool.
+   * Safe across both DOM-observed and canvas-inferred runs.
+   */
+  recordTactic(scope: LearningScope, runId: string, signal: TacticSignal): TacticRecord {
+    const key = scopeKey(scope);
+    const now = new Date().toISOString();
+    const id = computeTacticId(key, signal.levelKey, signal.kind, signal.signature);
+    const addSuccess = signal.outcome === "success" ? 1 : 0;
+    const addFail = signal.outcome === "fail" ? 1 : 0;
+    return this.transaction(() => {
+      const existing = this.db.prepare(
+        "SELECT success_count, fail_count FROM learning_tactics WHERE id=?",
+      ).get(id) as Row | undefined;
+      const successCount = ((existing?.success_count as number | undefined) ?? 0) + addSuccess;
+      const failCount = ((existing?.fail_count as number | undefined) ?? 0) + addFail;
+      const confidence = computeTacticConfidence(successCount, failCount);
+      const ruleJson = JSON.stringify(signal.rule);
+      const desc = signal.description.slice(0, 400);
+      this.db.prepare(`
+        INSERT INTO learning_tactics (
+          id, scope_key, level_key, kind, signature, rule_json, description,
+          success_count, fail_count, confidence, last_run_id, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+          rule_json=excluded.rule_json,
+          description=excluded.description,
+          success_count=excluded.success_count,
+          fail_count=excluded.fail_count,
+          confidence=excluded.confidence,
+          last_run_id=excluded.last_run_id,
+          updated_at=excluded.updated_at
+      `).run(
+        id, key, signal.levelKey, signal.kind, signal.signature, ruleJson, desc,
+        successCount, failCount, confidence, runId, now,
+      );
+      return {
+        id, scopeKey: key, levelKey: signal.levelKey, kind: signal.kind,
+        signature: signal.signature, rule: signal.rule, description: desc,
+        successCount, failCount, confidence, lastRunId: runId, updatedAt: now,
+      };
+    });
+  }
+
+  /** List accumulated tactics for this game/build/map scope, ordered by confidence and usage. */
+  listTactics(scope: LearningScope, limit = 300): TacticRecord[] {
+    const key = scopeKey(scope);
+    const max = Math.max(1, Math.min(1000, Math.floor(limit)));
+    const rows = this.db.prepare(`
+      SELECT id, scope_key, level_key, kind, signature, rule_json, description,
+             success_count, fail_count, confidence, last_run_id, updated_at
+      FROM learning_tactics
+      WHERE scope_key=?
+      ORDER BY confidence DESC, (success_count + fail_count) DESC, updated_at DESC
+      LIMIT ?
+    `).all(key, max) as Row[];
+    return rows.map((row) => ({
+      id: row.id as string,
+      scopeKey: row.scope_key as string,
+      levelKey: row.level_key as string,
+      kind: row.kind as TacticRecord["kind"],
+      signature: row.signature as string,
+      rule: JSON.parse(row.rule_json as string) as Record<string, unknown>,
+      description: row.description as string,
+      successCount: row.success_count as number,
+      failCount: row.fail_count as number,
+      confidence: row.confidence as number,
+      lastRunId: row.last_run_id as string,
+      updatedAt: row.updated_at as string,
+    }));
   }
 
   /** Close evidence intake and durably enqueue post-run learning. */

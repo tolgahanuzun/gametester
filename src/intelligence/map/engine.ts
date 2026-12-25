@@ -544,6 +544,77 @@ function toCandidate(geometry: Geometry, node: Node, stop: Stop): BoardPlanCandi
   };
 }
 
+function remainingCells(state: BoardState): number {
+  let total = 0;
+  for (const piece of state.pieces) total += piece.cells.length;
+  return total;
+}
+
+function formatShapeId(shapeId: string, cellCountHint?: number): string {
+  const m = /^shape-((?:\d+-\d+_?)+)$/.exec(shapeId);
+  if (!m) return shapeId;
+  const pts = m[1]!.split("_").filter(Boolean).map((pair) => {
+    const [r, c] = pair.split("-").map(Number);
+    return [r ?? 0, c ?? 0] as const;
+  });
+  if (!pts.length) return shapeId;
+  const maxR = Math.max(...pts.map((p) => p[0])) + 1;
+  const maxC = Math.max(...pts.map((p) => p[1])) + 1;
+  const count = cellCountHint ?? pts.length;
+  if (maxR === maxC && maxR * maxC === count) return `${maxR}x${maxC} square (${count} cells)`;
+  if (maxR === 1) return `1x${maxC} horizontal line (${count} cells)`;
+  if (maxC === 1) return `${maxR}x1 vertical line (${count} cells)`;
+  return `${maxR}x${maxC} shape (${count} cells, coords ${pts.map(([r, c]) => `${r},${c}`).join(" ")})`;
+}
+
+/** Concise human-readable gate shape/size constraints for LLM & planner advisories. */
+export function describeGateRequirements(level: LevelMap): string[] {
+  const hints: string[] = [];
+  for (const gate of level.gates) {
+    if (gate.provenance?.kind === "hypothesis") continue;
+    const color = gate.accepts.all.find((p) => p.op === "color_eq")?.value;
+    if (!color) continue;
+    const shapePred = gate.accepts.all.find((p) => p.op === "shape_in");
+    const minPred = gate.accepts.all.find((p) => p.op === "min_cells");
+    const maxPred = gate.accepts.all.find((p) => p.op === "max_cells");
+    const parts: string[] = [];
+    if (shapePred && shapePred.op === "shape_in" && shapePred.values.length) {
+      parts.push(`exact shape ${shapePred.values.map((v) => formatShapeId(v)).join(" or ")}`);
+    }
+    if (minPred && minPred.op === "min_cells") parts.push(`at least ${minPred.value} cells`);
+    if (maxPred && maxPred.op === "max_cells") parts.push(`at most ${maxPred.value} cells`);
+    if (!parts.length) continue;
+    hints.push(
+      `GATE RULE (${level.id}/${gate.id}, ${color}): requires ${parts.join(", ")}. ` +
+      `Do NOT merge ${color} pieces into any other shape/size — align pieces first before merging.`,
+    );
+  }
+  return hints;
+}
+
+/** True when a merge creates the final piece of its color with a shape/size no gate accepts. */
+function isDeadEndMerge(geometry: Geometry, action: SemanticAction, next: BoardState): boolean {
+  if (action.kind !== "merge") return false;
+  const merged = next.pieces.find((p) => p.id === action.pieceId);
+  if (!merged) return false;
+  const sameColorRemaining = next.pieces.filter((p) => p.color === merged.color).length;
+  const colorGates = geometry.level.gates.filter((g) => {
+    if (g.provenance?.kind === "hypothesis") return false;
+    const colorPred = g.accepts.all.find((p) => p.op === "color_eq");
+    return !colorPred || colorPred.value === merged.color;
+  });
+  if (!colorGates.length) return false;
+  const exceedsMax = colorGates.every((g) => {
+    const maxPred = g.accepts.all.find((p) => p.op === "max_cells");
+    return maxPred && maxPred.op === "max_cells" && merged.cells.length > maxPred.value;
+  });
+  if (exceedsMax) return true;
+  if (sameColorRemaining === 1) {
+    return !colorGates.some((g) => gateAccepts(geometry, merged, g));
+  }
+  return false;
+}
+
 function searchKey(state: BoardState): string {
   return `${boardProjection(state, true)}|${state.abilities?.unlock?.remainingUses ?? ""}:${state.abilities?.unlock?.selected ?? ""}`;
 }
@@ -592,22 +663,37 @@ export function planBoard(map: GameMap, state: BoardState, options: PlanBoardOpt
       const key = searchKey(next);
       const rawScore = options.scoreAction?.(action, node.state, next) ?? 0;
       const skillBonus = Number.isFinite(rawScore) ? Math.max(-0.2, Math.min(0.2, rawScore)) : 0;
-      const penalty = action.kind === "unlock" ? 0.75 : action.kind === "merge" && strategy === "safe" ? 0.15 : 0;
+      const deadEndMerge = strategy === "safe" && isDeadEndMerge(geometry, action, next);
+      const penalty = deadEndMerge
+        ? 100
+        : action.kind === "unlock"
+          ? 0.75
+          : action.kind === "merge" && strategy === "safe"
+            ? 0.55
+            : 0;
       const cost = node.cost + 1 + penalty - skillBonus;
       if ((seen.get(key) ?? Number.POSITIVE_INFINITY) <= cost) continue;
       seen.set(key, cost);
+      const cellsLeft = remainingCells(next);
       const child: Node = {
         state: next,
         parent: node,
         transition: { action, effect, next },
         depth: node.depth + 1,
         cost,
-        priority: cost + next.pieces.length * (strategy === "creative" ? 1.3 : 1),
+        // In safe strategy, prioritize actually clearing cells off the board (exits)
+        // over merging, because merging lowers pieces.length without reducing occupied
+        // cells and often reduces mobility on complex levels. Keep creative exploring merges.
+        priority: strategy === "creative"
+          ? cost + next.pieces.length * 1.3
+          : cost + cellsLeft * 0.65 + next.pieces.length * 0.35,
         order: ++order,
       };
       if (node === root) fallback.push(child);
-      if (!interim || child.state.pieces.length < interim.state.pieces.length ||
-        (child.state.pieces.length === interim.state.pieces.length && child.cost < interim.cost)) interim = child;
+      const interimCells = interim ? remainingCells(interim.state) : Number.POSITIVE_INFINITY;
+      if (!interim || cellsLeft < interimCells ||
+        (cellsLeft === interimCells && child.state.pieces.length < interim.state.pieces.length) ||
+        (cellsLeft === interimCells && child.state.pieces.length === interim.state.pieces.length && child.cost < interim.cost)) interim = child;
       if (child.state.phase === "complete") {
         winner = child;
         break;

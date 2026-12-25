@@ -205,6 +205,10 @@ export function buildDecisionUserText(
       : input.branchStrategy === "learned" ? ["Branch strategy: LEARNED. Prefer an applicable, previously verified tactic; otherwise optimize toward the goal using the current visible geometry."] : []),
     ...(input.mapAdvisory?.status==="guard_diverged" ? ["The previous mapped transition did not match the rendered board. Do not reuse that route; re-read this screen and use a different visible action."]
       : input.mapAdvisory?.status==="unprojectable" ? ["No suggested move can be projected into this browser viewport. Use a normal visible input instead of choosing a candidate or waiting."] : []),
+    ...(input.mapAdvisory?.lessons.length ? [
+      "Accumulated tactics from prior runs (verify against the current visible board before acting; prefer tactics that advance toward clearing the level):",
+      wrapUntrustedGameObservation(JSON.stringify({ learnedTactics: input.mapAdvisory.lessons.slice(0, 10) })),
+    ] : []),
     ...(input.mapAdvisory?.candidates.length ? [
       "The read-only game map was queried with the current observed board. Check the hints against the screen and goal. To use one, return its exact mapCandidateId with an empty plan and done=false. Do not invent candidate IDs. The host rechecks each displayed board before continuing.",
       wrapUntrustedGameObservation(JSON.stringify({ mapQuery: input.mapAdvisory })),
