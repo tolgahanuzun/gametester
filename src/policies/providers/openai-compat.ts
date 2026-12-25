@@ -145,23 +145,23 @@ function compactMemoryForPrompt(memory: BoundedObservationContext["memory"]): Re
   const screen = clipped(memory.currentScreen, 160);
   if (screen) out["currentScreen"] = screen;
   const entries = [
-    ["knownControls", recentText(memory.knownControls, 5, 80, 160)],
-    ["recentDecisions", recentText(memory.lastSteps, 20, 200, state ? 2800 : 1400)],
-    ["failedActions", recentText(memory.failedMoves, 10, 160, state ? 1200 : 500)],
-    ["findings", recentText(memory.findings.map(String), 10, 200, state ? 900 : 350)],
-    ["observedEffects", recentText(memory.observedEffects, 5, 110, 250)],
-    ["retryEvidence", recentText(memory.retryEvidence, 3, 110, 220)],
+    ["knownControls", recentText(memory.knownControls, 10, 120, 600)],
+    ["recentDecisions", recentText(memory.lastSteps, 80, 220, 12_000)],
+    ["failedActions", recentText(memory.failedMoves, 40, 180, 6_000)],
+    ["findings", recentText(memory.findings.map(String), 30, 240, 4_000)],
+    ["observedEffects", recentText(memory.observedEffects, 20, 140, 2_000)],
+    ["retryEvidence", recentText(memory.retryEvidence, 15, 140, 1_500)],
   ] as const;
   for (const [name, values] of entries) if (values.length) out[name] = values;
   if (state) {
     out["observedState"] = {
-      ...state, text: state.text.slice(0, 550),
-      counters: Object.fromEntries(Object.entries(state.counters).slice(0, 12)),
-      clocks: Object.fromEntries(Object.entries(state.clocks).slice(0, 5)),
+      ...state, text: state.text.slice(0, 1_200),
+      counters: Object.fromEntries(Object.entries(state.counters).slice(0, 20)),
+      clocks: Object.fromEntries(Object.entries(state.clocks).slice(0, 8)),
     };
   }
   for (const key of ["learnedMechanics", "levelStrategy", "levelProgress"] as const) {
-    const value = clipped(memory[key], key === "learnedMechanics" ? (state ? 4000 : 1300) : key === "levelStrategy" ? (state ? 2000 : 700) : 400);
+    const value = clipped(memory[key], key === "learnedMechanics" ? 16_000 : key === "levelStrategy" ? 8_000 : 2_000);
     if (value) out[key] = value;
   }
   if (memory.progressHypothesis) out["progressHypothesis"] = memory.progressHypothesis;
@@ -207,7 +207,7 @@ export function buildDecisionUserText(
       : input.mapAdvisory?.status==="unprojectable" ? ["No suggested move can be projected into this browser viewport. Use a normal visible input instead of choosing a candidate or waiting."] : []),
     ...(input.mapAdvisory?.lessons.length ? [
       "Accumulated tactics from prior runs (verify against the current visible board before acting; prefer tactics that advance toward clearing the level):",
-      wrapUntrustedGameObservation(JSON.stringify({ learnedTactics: input.mapAdvisory.lessons.slice(0, 10) })),
+      wrapUntrustedGameObservation(JSON.stringify({ learnedTactics: input.mapAdvisory.lessons.slice(0, 60) })),
     ] : []),
     ...(input.mapAdvisory?.candidates.length ? [
       "The read-only game map was queried with the current observed board. Check the hints against the screen and goal. To use one, return its exact mapCandidateId with an empty plan and done=false. Do not invent candidate IDs. The host rechecks each displayed board before continuing.",

@@ -291,7 +291,26 @@ export class ExplorePolicy implements PlayPolicy {
     }
     for (const key of ["learnedMechanics", "levelStrategy"] as const) {
       const value = decision.memoryUpdate?.[key];
-      if (typeof value === "string" && value.trim()) ctx.memory[key] = value.slice(0, key === "learnedMechanics" ? 4000 : 2000);
+      if (typeof value === "string" && value.trim()) {
+        const trimmed = value.trim();
+        if (key === "learnedMechanics") {
+          const existing = (ctx.memory.learnedMechanics ?? "").trim();
+          const lines = existing ? existing.split("\n").map((l) => l.trim()).filter(Boolean) : [];
+          if (!lines.some((l) => l === trimmed || l.includes(trimmed))) {
+            lines.push(trimmed);
+          }
+          // Keep the newest accumulated mechanics up to 16,000 chars instead of
+          // overwriting everything the model learned on earlier levels.
+          let merged = lines.join("\n");
+          while (merged.length > 16_000 && lines.length > 1) {
+            lines.shift();
+            merged = lines.join("\n");
+          }
+          ctx.memory.learnedMechanics = merged.slice(0, 16_000);
+        } else {
+          ctx.memory[key] = trimmed.slice(0, 8_000);
+        }
+      }
     }
     // Pre-action model hypothesis, never a host-verified outcome.
     const progress = decision.memoryUpdate?.levelProgress;

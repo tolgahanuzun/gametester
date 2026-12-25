@@ -518,7 +518,7 @@ export async function executeRun(input: ExecuteRunInput): Promise<ExecuteRunResu
       const restored = JSON.parse(fs.readFileSync(path.join(prevRunDir, "memory.json"), "utf-8")) as Partial<PolicyMemory>;
       // A resumed browser can start in a different scene. Restore general model
       // hypotheses, not old coordinates or old level/progress assertions.
-      if (typeof restored.learnedMechanics === "string") memory.learnedMechanics = restored.learnedMechanics.slice(0, 4000);
+      if (typeof restored.learnedMechanics === "string") memory.learnedMechanics = restored.learnedMechanics.slice(0, 16_000);
       if (scenario.mode !== "explore") {
         for (const key of ["levelStrategy", "levelProgress"] as const) if (typeof restored[key] === "string") memory[key] = restored[key]!.slice(0, 5000);
         memory.lastSteps = Array.isArray(restored.lastSteps) ? restored.lastSteps.filter((s): s is string => typeof s === "string").slice(-20) : memory.lastSteps;

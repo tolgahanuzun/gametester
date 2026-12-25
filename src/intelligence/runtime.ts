@@ -185,7 +185,7 @@ function narrowVisionLevels(levels: GameMap["levels"], observation: Observation)
 }
 
 const MAX_INFERRED_NO_EFFECT_STREAK = 2;
-const MAX_INFERRED_WITHOUT_MODEL = 8;
+const MAX_INFERRED_WITHOUT_MODEL = 24;
 const MAX_INFERRED_STATE_VISITS = 2;
 const MAX_INFERRED_NO_PROGRESS_OSCILLATIONS = 2;
 
@@ -358,7 +358,7 @@ export class IntelligenceSession {
     const verifiedLessons = applicableLessons(knowledge, { mode: this.mode, board: experienceBoard(map,board) }).map(describeLesson);
     const levelDef = map.levels.find((v) => v.id === board.levelId);
     const gateRules = levelDef ? describeGateRequirements(levelDef) : [];
-    const tacticHints = describeTopTactics(this.tactics, board.levelId, 8);
+    const tacticHints = describeTopTactics(this.tactics, board.levelId, 40);
     const loopHints = this.inferredLoopDetected
       ? [
           `LOOP DETECTED on ${board.levelId}: repeated sliding returned to the same board state without clearing any cells. ` +
