@@ -339,8 +339,16 @@ export class IntelligenceSession {
     const { mapVersion, knowledge, map, strategy } = this.config;
     const base: MapAdvisory = { mapVersion, knowledgeRevision: knowledge.revision, observationId: observation.observationId, status: "unknown", candidates: [], lessons: [] };
     const board = this.board;
+    const textSummary = observation.textSummary ?? "";
+    const deadlockHints = /\b(no way out|can't reach its gate|stuck piece|deadlock)\b/i.test(textSummary)
+      ? [
+          "DEADLOCK DIALOG DETECTED: Do NOT close the dialog to stay on an unsolvable board. " +
+          "Use Undo, Split Piece (if a ticket is available), or Replay/Reset to recover cleanly.",
+        ]
+      : [];
     if (!board || board.observationId !== observation.observationId || board.phase !== "playing") {
       this.counters.visualFallbacks++;
+      if (deadlockHints.length) base.lessons = deadlockHints;
       // A visual-only VLM must not be gifted a hidden level map. An explicit
       // source-assisted canvas run can use the schema for current-frame reading.
       return this.mode === "visual-only" || this.config.mode!=="auto" ? base : { ...base, vision: {
@@ -358,7 +366,7 @@ export class IntelligenceSession {
           `or no valid exit exists, use Undo or Free Reset to restart cleanly.`,
         ]
       : [];
-    base.lessons = [...new Set([...loopHints, ...gateRules, ...verifiedLessons, ...tacticHints])];
+    base.lessons = [...new Set([...deadlockHints, ...loopHints, ...gateRules, ...verifiedLessons, ...tacticHints])];
     if (board.confidence==="observed" && boardFingerprint(board) === this.suppressedFingerprint) return { ...base, status: "guard_diverged" };
     if (board.confidence==="inferred" && this.inferredFallbackNeeded) {
       this.counters.visualFallbacks++;

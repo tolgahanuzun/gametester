@@ -691,13 +691,16 @@ export function planBoard(map: GameMap, state: BoardState, options: PlanBoardOpt
       const rawScore = options.scoreAction?.(action, node.state, next) ?? 0;
       const skillBonus = Number.isFinite(rawScore) ? Math.max(-0.2, Math.min(0.2, rawScore)) : 0;
       const deadEndMerge = strategy === "safe" && isDeadEndMerge(geometry, action, next);
-      const penalty = deadEndMerge
-        ? 100
-        : action.kind === "unlock"
-          ? 0.75
-          : action.kind === "merge" && strategy === "safe"
-            ? 0.55
-            : 0;
+      // In safe strategy, never emit or explore a merge that is already provably
+      // incompatible with every matching gate (wrong final shape, exceeds max_cells,
+      // or wider/taller than the gate opening). Otherwise interim selection could
+      // still prefer it simply because pieces.length decreased by 1.
+      if (deadEndMerge) continue;
+      const penalty = action.kind === "unlock"
+        ? 0.75
+        : action.kind === "merge" && strategy === "safe"
+          ? 0.55
+          : 0;
       const cost = node.cost + 1 + penalty - skillBonus;
       if ((seen.get(key) ?? Number.POSITIVE_INFINITY) <= cost) continue;
       seen.set(key, cost);

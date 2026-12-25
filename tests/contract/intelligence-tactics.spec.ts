@@ -229,7 +229,11 @@ describe("opening-fit dead-end merge guard and oscillation detector", () => {
     };
     const plan = planBoard(map, state, { strategy: "safe", maxStates: 200 });
     expect(plan.candidates.length).toBeGreaterThan(0);
-    // The first action must NOT merge y1+y2 into a 4-wide piece that can never fit a 3-wide gate.
+    // Neither interim nor any candidate may start with merging y1+y2 into a 4-wide piece.
+    expect(plan.candidates.some((c) => {
+      const a = c.actions[0];
+      return a?.kind === "merge" && ((a.pieceId === "y1" && a.otherPieceId === "y2") || (a.pieceId === "y2" && a.otherPieceId === "y1"));
+    })).toBe(false);
     const first = plan.candidates[0]!.actions[0]!;
     expect(first.kind).not.toBe("merge");
   });
