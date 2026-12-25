@@ -63,10 +63,9 @@ export function extractTacticSignals(input: {
     outcome.kind === "observed_change" ||
     outcome.kind === "visual_transition" ||
     (typeof outcome.boardPixelRatio === "number" && outcome.boardPixelRatio > 0);
-  // Unchanged DOM alone is NOT proof of failure on a canvas game when board pixels moved.
-  const noEffect =
-    outcome.kind === "no_meaningful_change" ||
-    (!outcome.visibleChanged && !boardMoved);
+  // Only an explicit host-classified no-effect counts as a durable negative tactic.
+  // Never turn `uncertain` (e.g. missing after-observation) or canvas pixel progress into failure.
+  const noEffect = outcome.kind === "no_meaningful_change" && !outcome.visibleChanged && !boardMoved;
 
   if (noEffect) {
     const actionJson = JSON.stringify(action);
@@ -88,9 +87,8 @@ export function extractTacticSignals(input: {
     return signals;
   }
 
-  if (outcome.kind !== "observed_change" && verified !== true) return signals;
-  // Require verified transitions for cross-level positive learning when verification status is supplied.
-  if (verified === false) return signals;
+  // Positive cross-level tactics require verified transition proof (never unverified/modal predictions).
+  if (verified !== true) return signals;
 
   const piece = pieceAt(before, action.pieceId);
   if (action.kind === "exit" && piece) {

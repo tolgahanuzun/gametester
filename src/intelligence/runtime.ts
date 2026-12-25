@@ -357,9 +357,46 @@ export class IntelligenceSession {
     };
   }
 
-  private rememberDeadlockFromRecentInferred(observationId: string) {
-    const signal = this.recordEpisodeFailure(observationId, "deadlock");
-    if (signal) this.pendingDeadEndSignals.push(signal);
+  /**
+   * Record a model-only deadlock claim (`screenEvent: "deadlock"`) as an
+   * in-run recovery signal (bumps failure count for escalation/helper),
+   * WITHOUT persisting a durable hard-prune into `learning.sqlite`.
+   */
+  noteModelDeadlockClaim(observationId: string, explicitLevelId?: string): void {
+    if (this.lastDeadlockObservationId === observationId || this.deadlockEpisodeActive) return;
+    this.lastDeadlockObservationId = observationId;
+    this.deadlockEpisodeActive = true;
+    const targetLevel = explicitLevelId ?? this.activeLevelId ?? this.inferredRecentHistory.at(-1)?.levelId ?? this.lastLevel;
+    if (targetLevel) {
+      const nextCount = (this.levelFailureCounts.get(targetLevel) ?? 0) + 1;
+      this.levelFailureCounts.set(targetLevel, nextCount);
+      this.inferredDeadlockLevel = targetLevel;
+      if (nextCount >= 2) this.helperEscalateLevels.add(targetLevel);
+      this.inferredFallbackNeeded = true;
+    }
+  }
+
+  /**
+   * Reconcile a deferred post-action scan against its original semantic guard
+   * WITHOUT double-counting `mappedActions` or `inferredActions`.
+   * Call ONLY with an independent scanner board (`scanCanvasBoard`), never a
+   * model-supplied `boardObservation`.
+   */
+  reconcileCanvas(guard: SemanticGuard, after: BoardState | null, dispatched: boolean): "passed" | "unverified" {
+    const canvasVerified = dispatched && after !== null &&
+      guard.before.confidence !== "observed" &&
+      after.observationId !== guard.before.observationId &&
+      after.uncertainties.length === 0 &&
+      after.mapVersion === guard.expected.mapVersion &&
+      after.levelId === guard.expected.levelId &&
+      after.phase === guard.expected.phase &&
+      boardFingerprint(guard.expected) === boardFingerprint(after);
+    if (canvasVerified) {
+      this.counters.verifiedTransitions++;
+      this.counters.canvasVerifiedTransitions++;
+      return "passed";
+    }
+    return "unverified";
   }
 
   recordModelDecision() {
@@ -492,7 +529,8 @@ export class IntelligenceSession {
     }
     const isDeadlockDialog = /\b(no way out|can't reach its gate|stuck piece|deadlock)\b/i.test(textSummary);
     if (isDeadlockDialog) {
-      this.rememberDeadlockFromRecentInferred(observation.observationId);
+      const sig = this.recordEpisodeFailure(observation.observationId, "deadlock");
+      if (sig) this.pendingDeadEndSignals.push(sig);
     }
     const deadlockHints = isDeadlockDialog
       ? [

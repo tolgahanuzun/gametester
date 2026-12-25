@@ -733,14 +733,16 @@ export async function executeRun(input: ExecuteRunInput): Promise<ExecuteRunResu
     if (!knowledge||!intelligence) return;
     try { knowledge.record(intelligence.config.scope,record); } catch { learningError=true; }
   };
-  const finishVisionExperience=(fresh?: NonNullable<IntelligenceSession["currentBoard"]>|null)=>{
+  const finishVisionExperience = (fresh?: NonNullable<IntelligenceSession["currentBoard"]> | null, fromScanner = false) => {
     const pending=pendingVision;
     pendingVision=null;
     if (!pending||!intelligence) return;
     if (fresh?.observationId===pending.afterId && fresh.levelId===pending.record.before.levelId) {
       pending.record.after=experienceBoard(intelligence.config.map,fresh);
-      if (pending.semantic && pending.record.dispatched) {
-        const reconciled = intelligence.confirm(pending.semantic, fresh, true);
+      // Only reconcile against an independent pixel scanner board, never a model-supplied board.
+      // reconcileCanvas() updates verification counters without double-counting mappedActions.
+      if (fromScanner && pending.semantic && pending.record.dispatched) {
+        const reconciled = intelligence.reconcileCanvas(pending.semantic, fresh, true);
         if (reconciled === "passed") {
           pending.record.guard = "passed";
           pending.record.outcome = "observed_change";
@@ -1332,7 +1334,7 @@ export async function executeRun(input: ExecuteRunInput): Promise<ExecuteRunResu
                 expectedPieces,
               );
               if (scanned && intelligence.acceptVisionBoard(currentObs, scanned)) {
-                finishVisionExperience(intelligence.currentBoard);
+                finishVisionExperience(intelligence.currentBoard, true);
               }
             }
           }
@@ -1474,13 +1476,9 @@ export async function executeRun(input: ExecuteRunInput): Promise<ExecuteRunResu
         intelligence.markHelperConsulted(intelligence.currentBoard?.levelId);
       }
       if (intelligence && decision.screenEvent === "deadlock") {
-        const deadEndSignal = intelligence.recordEpisodeFailure(currentObs.observationId, decision.screenEvent);
-        if (deadEndSignal && knowledge && intelligence.config.learn) {
-          try {
-            const saved = knowledge.recordTactic(intelligence.config.scope, runId, deadEndSignal);
-            intelligence.upsertTactic(saved);
-          } catch { learningError = true; }
-        }
+        // Model-only deadlock claims stay as in-run recovery hints / escalation triggers;
+        // do NOT persist a durable hard-prune without independent host/DOM failure evidence.
+        intelligence.noteModelDeadlockClaim(currentObs.observationId);
       }
       if (decision.mapCandidateId && intelligence) {
         const selected = intelligence.planned(currentObs,decision.mapCandidateId);
@@ -1853,7 +1851,7 @@ export async function executeRun(input: ExecuteRunInput): Promise<ExecuteRunResu
                 expected: experienceBoard(intelligence.config.map, semantic.expected),
                 outcome,
                 dispatched,
-                verified: semantic.before.confidence === "observed" ? mappedGuard === "passed" : undefined,
+                verified: mappedGuard === "passed",
               });
               for (const sig of signals) {
                 const saved = knowledge.recordTactic(intelligence.config.scope, runId, sig);

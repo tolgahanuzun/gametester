@@ -53,7 +53,7 @@ describe("persistent tactic pool", () => {
       action: { kind: "slide", pieceId: "blocker", direction: "right", distanceCells: 1 },
       before: boardBefore,
       expected: boardAfterOpenExit,
-      outcome: { kind: "uncertain", visibleChanged: false },
+      outcome: { kind: "no_meaningful_change", visibleChanged: false },
     });
     expect(signals).toHaveLength(1);
     expect(signals[0]).toMatchObject({
@@ -61,6 +61,16 @@ describe("persistent tactic pool", () => {
       kind: "avoid_dead_action",
       outcome: "fail",
     });
+
+    // An `uncertain` outcome (e.g. missing after-observation) must NOT become a durable negative tactic.
+    const uncertain = extractTacticSignals({
+      boardFingerprint: "fp_1",
+      action: { kind: "slide", pieceId: "blocker", direction: "right", distanceCells: 1 },
+      before: boardBefore,
+      expected: boardAfterOpenExit,
+      outcome: { kind: "uncertain", visibleChanged: false },
+    });
+    expect(uncertain).toHaveLength(0);
   });
 
   it("extracts cross-level clear_blocker and exit_first tactics from observed changes", () => {
@@ -70,6 +80,7 @@ describe("persistent tactic pool", () => {
       before: boardBefore,
       expected: boardAfterOpenExit,
       outcome: { kind: "observed_change", visibleChanged: true },
+      verified: true,
     });
     expect(blockerSignals).toHaveLength(1);
     expect(blockerSignals[0]).toMatchObject({
@@ -85,6 +96,7 @@ describe("persistent tactic pool", () => {
       before: boardAfterOpenExit,
       expected: null,
       outcome: { kind: "observed_change", visibleChanged: true },
+      verified: true,
     });
     expect(exitSignals).toHaveLength(1);
     expect(exitSignals[0]).toMatchObject({
@@ -93,6 +105,17 @@ describe("persistent tactic pool", () => {
       outcome: "success",
       rule: { pieceColor: "blue", gateColor: "blue" },
     });
+
+    // Unverified positive transitions must NOT persist cross-level positive tactics.
+    const unverifiedExit = extractTacticSignals({
+      boardFingerprint: "fp_2",
+      action: { kind: "exit", pieceId: "target", gateId: "gate_blue" },
+      before: boardAfterOpenExit,
+      expected: null,
+      outcome: { kind: "observed_change", visibleChanged: true },
+      verified: false,
+    });
+    expect(unverifiedExit).toHaveLength(0);
   });
 
   it("persists tactics across LearningStore restarts and scores planner actions", () => {
@@ -112,6 +135,7 @@ describe("persistent tactic pool", () => {
         before: boardBefore,
         expected: boardAfterOpenExit,
         outcome: { kind: "observed_change", visibleChanged: true },
+        verified: true,
       });
       const exitSignals = extractTacticSignals({
         boardFingerprint: "fp_exit",
@@ -119,6 +143,7 @@ describe("persistent tactic pool", () => {
         before: boardAfterOpenExit,
         expected: null,
         outcome: { kind: "observed_change", visibleChanged: true },
+        verified: true,
       });
       for (const sig of [...deadSignals, ...blockerSignals, ...exitSignals]) {
         s1.recordTactic(scope, "run_1", sig);
@@ -567,6 +592,63 @@ describe("opening-fit dead-end merge guard and oscillation detector", () => {
     const drained = session.drainPendingDeadEndSignals();
     expect(drained).toHaveLength(1);
     expect(drained[0]?.kind).toBe("dead_end_transition");
+    expect(session.drainPendingDeadEndSignals()).toHaveLength(0);
+  });
+
+  it("keeps reconcileCanvas single-counted and model deadlock claims non-durable", () => {
+    const map = makeOpeningMap();
+    const session = new IntelligenceSession(
+      {
+        map,
+        mapVersion: map.rulesetVersion,
+        sourcePath: "synthetic",
+        scope,
+        knowledge: { revision: 0, lessons: [] },
+        mode: "auto",
+        learn: true,
+        allowSourceMap: true,
+        strategy: "safe",
+        branches: 1,
+      },
+      "source-assisted",
+    );
+    const stateA: BoardState = {
+      observationId: "obs_a",
+      stateId: "obs_a",
+      mapVersion: map.rulesetVersion,
+      levelId: "L11",
+      attempt: 1,
+      phase: "playing",
+      confidence: "inferred",
+      pieces: [{ id: "p0", color: "yellow", cells: [[1, 1]], lock: { status: "none" } }],
+      counters: { pieces: 1 },
+      uncertainties: [],
+      calibration: {
+        observationId: "obs_a",
+        viewportCss: { width: 800, height: 600 },
+        boardRect: { x: 100, y: 100, width: 600, height: 500 },
+      },
+    };
+    const stateB: BoardState = {
+      ...stateA,
+      observationId: "obs_b",
+      stateId: "obs_b",
+      pieces: [{ id: "p0", color: "yellow", cells: [[1, 2]], lock: { status: "none" } }],
+      calibration: { ...stateA.calibration!, observationId: "obs_b" },
+    };
+    const slideRight = { kind: "slide" as const, pieceId: "p0", direction: "right" as const, distanceCells: 1 };
+    // Initial confirm leaves mappedActions=1, inferredActions=1.
+    expect(session.confirm({ before: stateA, action: slideRight, expected: stateB }, null, true)).toBe("unverified");
+    // Deferred scanner reconciliation updates verifiedTransitions without double-counting mappedActions/inferredActions.
+    expect(session.reconcileCanvas({ before: stateA, action: slideRight, expected: stateB }, stateB, true)).toBe("passed");
+    expect(session.counters.mappedActions).toBe(1);
+    expect(session.counters.inferredActions).toBe(1);
+    expect(session.counters.verifiedTransitions).toBe(1);
+    expect(session.counters.canvasVerifiedTransitions).toBe(1);
+
+    // Model-only deadlock claim bumps in-run failure count without persisting any dead_end_transition.
+    session.noteModelDeadlockClaim("obs_m1", "L11");
+    expect(session.getLevelFailures("L11")).toBe(1);
     expect(session.drainPendingDeadEndSignals()).toHaveLength(0);
   });
 });
