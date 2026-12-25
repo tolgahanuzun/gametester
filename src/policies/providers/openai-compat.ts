@@ -73,6 +73,7 @@ const ModelOutputSchema = z
     done: z.boolean().optional(),
     mapCandidateId: z.string().max(100).optional(),
     boardObservation: z.unknown().optional(),
+    screenEvent: z.enum(["deadlock", "level_failed", "out_of_lives", "side_mode", "level_complete"]).optional(),
     note: z.string().max(400).optional(),
     confidence: z.number().min(0).max(1).optional(),
     proposedFindings: z.array(ProposedFindingSchema).max(5).default([]),
@@ -89,7 +90,8 @@ export function languageInstruction(language: "tr" | "en" = "tr") {
 }
 
 export const SYSTEM_PROMPT = `You are a gameplay QA policy controlling a browser game through declarative actions only.
-Output strict JSON: {"plan":[{"action":{...},"description":"...","postcondition":{"type":"pixelChanged","minRatio":0.001}}],"done":false,"note":"...","confidence":0.0,"proposedFindings":[],"memoryUpdate":{"learnedMechanics":"...","levelStrategy":"...","levelProgress":"..."}}
+Output strict JSON: {"plan":[{"action":{...},"description":"...","postcondition":{"type":"pixelChanged","minRatio":0.001}}],"done":false,"screenEvent":null,"note":"...","confidence":0.0,"proposedFindings":[],"memoryUpdate":{"learnedMechanics":"...","levelStrategy":"...","levelProgress":"..."}}
+Optional "screenEvent": omit normally, or set to "deadlock" (e.g. No Way Out / stuck piece dialog), "level_failed" (Time's Up / failed), "out_of_lives", "side_mode" (Daily Puzzle / bonus level), or "level_complete" when clearly visible on screen.
 Allowed action kinds:
 - {"kind":"tap","at":{"x":0..1,"y":0..1}}
 - {"kind":"drag","from":{"x":0..1,"y":0..1},"to":{"x":0..1,"y":0..1},"durationMs":50..3000}
@@ -390,6 +392,10 @@ export function parseModelOutput(content: string, allowReload: boolean): ModelDe
         ...(typeof rawObject.done === "boolean" ? { done: rawObject.done } : {}),
         ...(typeof rawObject.mapCandidateId === "string" ? { mapCandidateId: rawObject.mapCandidateId.slice(0, 100) } : {}),
         ...(rawObject.boardObservation !== undefined ? { boardObservation: rawObject.boardObservation } : {}),
+        ...(typeof rawObject.screenEvent === "string" &&
+          ["deadlock", "level_failed", "out_of_lives", "side_mode", "level_complete"].includes(rawObject.screenEvent)
+          ? { screenEvent: rawObject.screenEvent }
+          : {}),
         ...(typeof rawObject.note === "string" ? { note: rawObject.note.slice(0, 400) } : {}),
         ...(typeof rawObject.confidence === "number" && Number.isFinite(rawObject.confidence)
           ? { confidence: Math.max(0, Math.min(1, rawObject.confidence)) }
@@ -422,6 +428,7 @@ export function parseModelOutput(content: string, allowReload: boolean): ModelDe
     memoryUpdate: out.memoryUpdate,
     mapCandidateId: out.mapCandidateId,
     boardObservation: out.boardObservation,
+    ...(out.screenEvent ? { screenEvent: out.screenEvent } : {}),
   };
 }
 

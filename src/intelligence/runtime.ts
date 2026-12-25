@@ -4,8 +4,8 @@ import type { Observation } from "../contracts/observation.js";
 import type { Scenario } from "../contracts/manifest.js";
 import type { PlannedAction, PolicyDecision } from "../policies/policy.js";
 import {
-  applicableLessons, describeLesson, describeTopTactics, scoreActionWithTactics, scoreLearnedAction,
-  type ExperienceBoard, type KnowledgeSnapshot, type LearningScope, type TacticRecord,
+  applicableLessons, collectBlockedTransitions, describeLesson, describeTopTactics, scoreActionWithTactics, scoreLearnedAction,
+  type ExperienceBoard, type KnowledgeSnapshot, type LearningScope, type TacticRecord, type TacticSignal,
 } from "./learning/index.js";
 import { describeGateRequirements, listLegalExits, matchesPredictedBoard, parseBoardState, pieceShape, planBoard, resolveCalibration, toBrowserAction, validateSemanticAction, type BoardState, type GameMap, type SemanticAction, type VisibleDom } from "./map/index.js";
 import type { VersionedGameMap } from "./registry.js";
@@ -167,6 +167,8 @@ export interface MapAdvisory {
   candidates: Array<{ id: string; reason: string; actions: SemanticAction[] }>;
   lessons: string[];
   vision?: { levels: Array<{ id: string; rows: number; cols: number }>; controls: GameMap["controls"] };
+  helperRecommended?: boolean;
+  levelFailureCount?: number;
 }
 
 function narrowVisionLevels(levels: GameMap["levels"], observation: Observation): Array<{ id: string; rows: number; cols: number }> {
@@ -190,7 +192,17 @@ const MAX_INFERRED_STATE_VISITS = 2;
 const MAX_INFERRED_NO_PROGRESS_OSCILLATIONS = 2;
 
 export class IntelligenceSession {
-  readonly counters = { mapLookups: 0, mappedActions: 0, verifiedTransitions: 0, guardMisses: 0, learnedReorders: 0, visualFallbacks: 0, inferredActions:0 };
+  readonly counters = {
+    mapLookups: 0,
+    mappedActions: 0,
+    verifiedTransitions: 0,
+    canvasVerifiedTransitions: 0,
+    deadEndsBlocked: 0,
+    guardMisses: 0,
+    learnedReorders: 0,
+    visualFallbacks: 0,
+    inferredActions: 0,
+  };
   lastVisionBoardRejection: string | null = null;
   private board: BoardState | null = null;
   private candidates: Candidate[] = [];
@@ -198,9 +210,15 @@ export class IntelligenceSession {
   private suppressedFingerprint: string | null = null;
   private inferredSuppressedActions = new Set<string>();
   private inferredDeadEndActions = new Set<string>();
-  private inferredRecentHistory: Array<{ levelId: string; fp: string; actionKey: string }> = [];
+  private inferredRecentHistory: Array<{ levelId: string; fp: string; actionKey: string; action: SemanticAction; irreversible: boolean }> = [];
   private inferredDeadlockLevel: string | null = null;
   private lastDeadlockObservationId: string | null = null;
+  private levelFailureCounts = new Map<string, number>();
+  private helperEscalateLevels = new Set<string>();
+  private lastPlanStatus: string = "unknown";
+  private lastLevelMoves = new Map<string, number>();
+  private lastLevelPieces = new Map<string, number>();
+  private activeLevelId: string | null = null;
   private inferredNoEffectStreak = 0;
   private inferredSinceModelCall = 0;
   private inferredFallbackNeeded = false;
@@ -214,15 +232,34 @@ export class IntelligenceSession {
   private tactics: TacticRecord[] = [];
 
   constructor(readonly config: FrozenIntelligence, readonly observationMode: Scenario["observationMode"], initialTactics: readonly TacticRecord[] = []) {
-    this.tactics = [...initialTactics];
+    this.setTactics(initialTactics);
   }
   get mode() { return this.observationMode === "visual-only" && !this.config.allowSourceMap ? "visual-only" : "source-assisted"; }
   get currentBoard() { return this.board; }
-  setTactics(tactics: readonly TacticRecord[]) { this.tactics = [...tactics]; }
+  setTactics(tactics: readonly TacticRecord[]) {
+    this.tactics = [...tactics];
+    for (const t of this.tactics) {
+      if (t.kind === "dead_end_transition" && t.failCount >= 1) {
+        this.inferredDeadEndActions.add(t.signature);
+        const prev = this.levelFailureCounts.get(t.levelKey) ?? 0;
+        this.levelFailureCounts.set(t.levelKey, Math.max(prev, t.failCount));
+      }
+    }
+  }
   upsertTactic(record: TacticRecord) {
     const idx = this.tactics.findIndex((t) => t.id === record.id);
     if (idx >= 0) this.tactics[idx] = record;
     else this.tactics.push(record);
+    if (record.kind === "dead_end_transition" && record.failCount >= 1) {
+      this.inferredDeadEndActions.add(record.signature);
+    }
+  }
+  getLevelFailures(levelId: string): number {
+    return this.levelFailureCounts.get(levelId) ?? 0;
+  }
+  markHelperConsulted(levelId?: string | null) {
+    if (levelId) this.helperEscalateLevels.delete(levelId);
+    else this.helperEscalateLevels.clear();
   }
   invalidate() {
     this.queue = [];
@@ -245,17 +282,73 @@ export class IntelligenceSession {
     this.inferredLoopDetected = false;
   }
 
-  private rememberDeadlockFromRecentInferred(observationId: string) {
-    if (this.lastDeadlockObservationId === observationId) return;
+  /**
+   * Conflict-directed backjumping on deadlock / reset / failure:
+   * finds the last unblocked irreversible move (`merge` or `exit`, falling back
+   * to the last unblocked move) in the current attempt's trajectory, permanently
+   * suppresses it for this level, increments the failure count, and returns a
+   * persistable `dead_end_transition` TacticSignal for LearningStore.
+   */
+  recordEpisodeFailure(observationId: string, reason: string, explicitLevelId?: string): TacticSignal | null {
+    if (this.lastDeadlockObservationId === observationId) return null;
     this.lastDeadlockObservationId = observationId;
-    const tail = this.inferredRecentHistory.slice(-2);
-    for (const entry of tail) {
-      this.inferredDeadEndActions.add(entry.actionKey);
-      this.inferredDeadlockLevel = entry.levelId;
+    const levelId = explicitLevelId ?? this.activeLevelId ?? this.inferredRecentHistory.at(-1)?.levelId ?? this.lastLevel;
+    const levelHistory = levelId
+      ? this.inferredRecentHistory.filter((entry) => entry.levelId === levelId)
+      : this.inferredRecentHistory;
+
+    let chosen: { levelId: string; fp: string; actionKey: string; action: SemanticAction; irreversible: boolean } | undefined;
+    for (let i = levelHistory.length - 1; i >= 0; i--) {
+      const candidate = levelHistory[i]!;
+      if (candidate.irreversible && !this.inferredDeadEndActions.has(candidate.actionKey)) {
+        chosen = candidate;
+        break;
+      }
     }
-    if (tail.length > 0) {
+    if (!chosen) {
+      for (let i = levelHistory.length - 1; i >= 0; i--) {
+        const candidate = levelHistory[i]!;
+        if (!this.inferredDeadEndActions.has(candidate.actionKey)) {
+          chosen = candidate;
+          break;
+        }
+      }
+    }
+    if (!chosen) {
+      chosen = levelHistory.at(-1);
+    }
+
+    const targetLevel = chosen?.levelId ?? levelId;
+    if (targetLevel) {
+      const nextCount = (this.levelFailureCounts.get(targetLevel) ?? 0) + 1;
+      this.levelFailureCounts.set(targetLevel, nextCount);
+      this.inferredDeadlockLevel = targetLevel;
+      if (nextCount >= 2) this.helperEscalateLevels.add(targetLevel);
       this.inferredFallbackNeeded = true;
     }
+
+    if (!chosen) return null;
+    this.inferredDeadEndActions.add(chosen.actionKey);
+    this.counters.deadEndsBlocked++;
+    const actionLabel = chosen.action.kind === "slide"
+      ? `slide ${chosen.action.pieceId} ${chosen.action.direction} ${chosen.action.distanceCells}`
+      : chosen.action.kind === "merge"
+        ? `merge ${chosen.action.pieceId}+${chosen.action.otherPieceId}`
+        : chosen.action.kind === "exit"
+          ? `exit ${chosen.action.pieceId} via ${chosen.action.gateId}`
+          : `unlock ${chosen.action.pieceId}`;
+    return {
+      levelKey: chosen.levelId,
+      kind: "dead_end_transition",
+      signature: chosen.actionKey,
+      rule: { boardFingerprint: chosen.fp, action: chosen.action, reason },
+      description: `Avoid dead-end ${actionLabel} on ${chosen.levelId} (led to ${reason}; blocked across attempts and runs).`,
+      outcome: "fail",
+    };
+  }
+
+  private rememberDeadlockFromRecentInferred(observationId: string) {
+    this.recordEpisodeFailure(observationId, "deadlock");
   }
 
   recordModelDecision() {
@@ -286,9 +379,11 @@ export class IntelligenceSession {
     const visits = (this.inferredStateVisits.get(fp) ?? 0) + 1;
     this.inferredStateVisits.set(fp, visits);
     const actionKey = `${fp}|${JSON.stringify(guard.action)}`;
-    this.inferredRecentHistory.push({ levelId: guard.before.levelId, fp, actionKey });
-    if (this.inferredRecentHistory.length > 16) {
-      this.inferredRecentHistory.splice(0, this.inferredRecentHistory.length - 16);
+    this.activeLevelId = guard.before.levelId;
+    const irreversible = guard.action.kind === "merge" || guard.action.kind === "exit";
+    this.inferredRecentHistory.push({ levelId: guard.before.levelId, fp, actionKey, action: guard.action, irreversible });
+    if (this.inferredRecentHistory.length > 24) {
+      this.inferredRecentHistory.splice(0, this.inferredRecentHistory.length - 24);
     }
     const noEffect = outcome.kind === "no_meaningful_change" || !outcome.visibleChanged;
     if (noEffect) {
@@ -364,6 +459,23 @@ export class IntelligenceSession {
     const base: MapAdvisory = { mapVersion, knowledgeRevision: knowledge.revision, observationId: observation.observationId, status: "unknown", candidates: [], lessons: [] };
     const board = this.board;
     const textSummary = observation.textSummary ?? "";
+    const levelMatch = /\b(?:LEVEL|LVL|BÖLÜM|BOLUM|SEVİYE|SEVIYE)\s*0*(\d{1,4})\b/i.exec(textSummary);
+    const detectedLevelId = levelMatch ? `L${String(Number(levelMatch[1])).padStart(2, "0")}` : board?.levelId ?? this.activeLevelId;
+    if (detectedLevelId && /\bMoves\s+(\d+)\b/i.test(textSummary)) {
+      const movesNow = Number(/\bMoves\s+(\d+)\b/i.exec(textSummary)![1]);
+      const prevMoves = this.lastLevelMoves.get(detectedLevelId);
+      const piecesMatch = /\bPieces\s+(\d+)\b/i.exec(textSummary);
+      const piecesNow = piecesMatch ? Number(piecesMatch[1]) : undefined;
+      const prevPieces = this.lastLevelPieces.get(detectedLevelId);
+      const regressed =
+        (prevMoves !== undefined && prevMoves >= 2 && movesNow < prevMoves && movesNow <= 1) ||
+        (prevPieces !== undefined && piecesNow !== undefined && piecesNow > prevPieces && movesNow === 0);
+      if (regressed && this.inferredRecentHistory.some((h) => h.levelId === detectedLevelId)) {
+        this.recordEpisodeFailure(observation.observationId, "reset_or_regression", detectedLevelId);
+      }
+      this.lastLevelMoves.set(detectedLevelId, movesNow);
+      if (piecesNow !== undefined) this.lastLevelPieces.set(detectedLevelId, piecesNow);
+    }
     const isDeadlockDialog = /\b(no way out|can't reach its gate|stuck piece|deadlock)\b/i.test(textSummary);
     if (isDeadlockDialog) {
       this.rememberDeadlockFromRecentInferred(observation.observationId);
@@ -399,11 +511,15 @@ export class IntelligenceSession {
     const verifiedLessons = applicableLessons(knowledge, { mode: this.mode, board: experienceBoard(map,board) }).map(describeLesson);
     const levelDef = map.levels.find((v) => v.id === board.levelId);
     const gateRules = levelDef ? describeGateRequirements(levelDef) : [];
-    const tacticHints = describeTopTactics(this.tactics, board.levelId, 40);
-    const deadEndMemoryHints = this.inferredDeadlockLevel === board.levelId
+    const tacticHints = describeTopTactics(this.tactics, board.levelId, 8);
+    const failureCount = this.getLevelFailures(board.levelId);
+    this.activeLevelId = board.levelId;
+    base.levelFailureCount = failureCount;
+    base.helperRecommended = this.helperEscalateLevels.has(board.levelId);
+    const deadEndMemoryHints = this.inferredDeadlockLevel === board.levelId || failureCount > 0
       ? [
-          `DEADLOCK MEMORY on ${board.levelId}: a previous inferred move sequence led to a deadlock / "No Way Out!". ` +
-          `Those dead-end moves are suppressed; choose an alternative move order or keep pieces smaller.`,
+          `DEADLOCK MEMORY on ${board.levelId} (${failureCount} failure(s)): a previous move sequence led to a deadlock / reset. ` +
+          `Dead-end transitions are hard-pruned; choose a different merge/exit order or keep pieces smaller.`,
         ]
       : [];
     const loopHints = this.inferredLoopDetected
@@ -437,9 +553,18 @@ export class IntelligenceSession {
         : 0;
       return lessonScore + tacticScore;
     };
-    const result = planBoard(map, board, { strategy: strategy === "creative" ? "creative" : "safe",
-      ...(strategy !== "creative" && (knowledge.lessons.length || this.tactics.length) ? {scoreAction} : {}) });
+    const persistedBlocked = collectBlockedTransitions(this.tactics, board.levelId);
+    const isBlockedTransition = (state: BoardState, action: SemanticAction): boolean => {
+      const key = `${boardFingerprint(state)}|${JSON.stringify(action)}`;
+      return this.inferredDeadEndActions.has(key) || persistedBlocked.has(key);
+    };
+    const result = planBoard(map, board, {
+      strategy: strategy === "creative" ? "creative" : "safe",
+      ...(strategy !== "creative" && (knowledge.lessons.length || this.tactics.length) ? { scoreAction } : {}),
+      ...(strategy !== "creative" && (this.inferredDeadEndActions.size || persistedBlocked.size) ? { isBlockedTransition } : {}),
+    });
     this.counters.mapLookups++;
+    this.lastPlanStatus = result.status;
     base.status = result.status;
     const level=map.levels.find((v)=>v.id===board.levelId);
     const calibration=board.calibration??(level?resolveCalibration(level,observation):null);
@@ -449,13 +574,23 @@ export class IntelligenceSession {
       if (!first || !calibration || !toBrowserAction(map,board,first,calibration,{allowInferred:this.config.mode==="auto"})) return [];
       if (fingerprint) {
         const key = `${fingerprint}|${JSON.stringify(first)}`;
-        if (this.inferredSuppressedActions.has(key) || this.inferredDeadEndActions.has(key)) return [];
+        if (this.inferredSuppressedActions.has(key) || this.inferredDeadEndActions.has(key) || persistedBlocked.has(key)) {
+          this.counters.deadEndsBlocked++;
+          return [];
+        }
       }
       const expected = validateSemanticAction(map, board, first);
-      const score = first && expected ? scoreLearnedAction(knowledge,{
+      const lessonScore = first && expected ? scoreLearnedAction(knowledge,{
         mode: this.mode, action: first, before: experienceBoard(map,board), expected: experienceBoard(map,expected),
       }) : 0;
-      return [{ id: `${observation.observationId}:${i}`, reason:candidate.reason, actions:candidate.actions, score }];
+      const tacticScore = first && expected && this.tactics.length ? scoreActionWithTactics(this.tactics, {
+        levelId: board.levelId,
+        boardFingerprint: boardFingerprint(board),
+        action: first,
+        before: experienceBoard(map, board),
+        expected: experienceBoard(map, expected),
+      }) : 0;
+      return [{ id: `${observation.observationId}:${i}`, reason:candidate.reason, actions:candidate.actions, score: lessonScore + tacticScore }];
     });
     this.candidates = strategy === "creative" ? original : [...original].sort((a,b)=>b.score-a.score);
     if (original[0] && this.candidates[0]?.id !== original[0].id) this.counters.learnedReorders++;
@@ -475,6 +610,15 @@ export class IntelligenceSession {
     const board = this.board;
     if (!board || board.observationId !== observation.observationId) return null;
     if (board.confidence === "inferred" && this.inferredFallbackNeeded && typeof candidateId !== "string") return null;
+    if (board.confidence === "inferred" && typeof candidateId !== "string") {
+      const failures = this.getLevelFailures(board.levelId);
+      // Attempt-aware escalation ladder:
+      // 0 failures -> auto-pilot
+      // 1 failure  -> only auto-execute a complete simulated clear (route_found)
+      // 2+ failures -> yield to primary LLM (assist mode) with helper escalation
+      if (failures >= 2) return null;
+      if (failures === 1 && this.lastPlanStatus !== "route_found") return null;
+    }
     let current = this.queue[0];
     let picked: Candidate | undefined;
     if (!current) {
@@ -504,6 +648,18 @@ export class IntelligenceSession {
     if (guard.before.confidence !== "observed") {
       this.counters.inferredActions++;
       this.queue=[];
+      const canvasVerified = dispatched && after !== null &&
+        after.observationId !== guard.before.observationId &&
+        after.uncertainties.length === 0 &&
+        after.mapVersion === guard.expected.mapVersion &&
+        after.levelId === guard.expected.levelId &&
+        after.phase === guard.expected.phase &&
+        boardFingerprint(guard.expected) === boardFingerprint(after);
+      if (canvasVerified) {
+        this.counters.verifiedTransitions++;
+        this.counters.canvasVerifiedTransitions++;
+        return "passed" as const;
+      }
       return "unverified" as const;
     }
     const verified = dispatched && guard.before.confidence === "observed" && after !== null &&

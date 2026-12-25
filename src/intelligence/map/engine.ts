@@ -450,6 +450,8 @@ export interface PlanBoardOptions {
   maxMillis?: number;
   /** Scores only already allowed transitions; cannot make a move legal. */
   scoreAction?: (action: SemanticAction, state: BoardState, expected: BoardState) => number;
+  /** Optional hard-prune predicate for transitions known to lead to dead ends. */
+  isBlockedTransition?: (state: BoardState, action: SemanticAction) => boolean;
 }
 
 interface Node { state: BoardState; parent: Node | null; transition?: Transition; depth: number; cost: number; priority: number; order: number }
@@ -692,6 +694,7 @@ export function planBoard(map: GameMap, state: BoardState, options: PlanBoardOpt
     for (const entry of actions) {
       if (expired() || seen.size >= maxStates) break;
       const { action, effect } = entry;
+      if (options.isBlockedTransition?.(node.state, action)) continue;
       const next = makePrediction(pos, geometry, action);
       const key = searchKey(next);
       const rawScore = options.scoreAction?.(action, node.state, next) ?? 0;

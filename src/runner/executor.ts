@@ -1452,6 +1452,18 @@ export async function executeRun(input: ExecuteRunInput): Promise<ExecuteRunResu
         if (picked) decision={...decision,plan:picked.plan,done:false,source:"intelligence",decisionOutcome:"action"};
       }
       finishVisionExperience();
+      if (decision.modelRole === "helper" && intelligence) {
+        intelligence.markHelperConsulted(intelligence.currentBoard?.levelId);
+      }
+      if (intelligence && (decision.screenEvent === "deadlock" || decision.screenEvent === "level_failed")) {
+        const deadEndSignal = intelligence.recordEpisodeFailure(currentObs.observationId, decision.screenEvent);
+        if (deadEndSignal && knowledge && intelligence.config.learn) {
+          try {
+            const saved = knowledge.recordTactic(intelligence.config.scope, runId, deadEndSignal);
+            intelligence.upsertTactic(saved);
+          } catch { learningError = true; }
+        }
+      }
       if (decision.mapCandidateId && intelligence) {
         const selected = intelligence.planned(currentObs,decision.mapCandidateId);
         // An unusable binding may not produce an empty-plan terminal shortcut.
@@ -2704,17 +2716,6 @@ export async function executeRun(input: ExecuteRunInput): Promise<ExecuteRunResu
     finishVisionExperience();
     if (knowledge && intelligence) {
       try {
-        const mechanicNote = memory.learnedMechanics?.trim();
-        if (mechanicNote && mechanicNote.length >= 20) {
-          knowledge.recordTactic(intelligence.config.scope, runId, {
-            levelKey: "*",
-            kind: "general_tactic",
-            signature: crypto.createHash("sha256").update(mechanicNote).digest("hex").slice(0, 24),
-            rule: { source: "llm_learned_mechanics" },
-            description: mechanicNote.slice(0, 400),
-            outcome: state === "completed" ? "success" : "fail",
-          });
-        }
         knowledge.queue(intelligence.config.scope,{runId,branchId:runId,state,goalVerification,
           inputRevision:intelligence.config.knowledge.revision,sourceMode:intelligence.mode});
         store.markLearningQueued(runId);

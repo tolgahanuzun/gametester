@@ -6,7 +6,7 @@ export {
 } from "./contracts.js";
 export { applicableLessons, describeLesson, inspectVisionCandidates, scoreLearnedAction, type LessonQuery } from "./lessons.js";
 export {
-  computeTacticConfidence, computeTacticId, describeTopTactics, extractTacticSignals, scoreActionWithTactics,
+  collectBlockedTransitions, computeTacticConfidence, computeTacticId, describeTopTactics, extractTacticSignals, scoreActionWithTactics,
   type TacticKind, type TacticRecord, type TacticSignal,
 } from "./tactics.js";
 export { LearningStore } from "./store.js";

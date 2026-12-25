@@ -396,4 +396,104 @@ describe("opening-fit dead-end merge guard and oscillation detector", () => {
     expect(resetAdv.lessons.some((l) => l.includes("DEADLOCK MEMORY on L11"))).toBe(true);
     expect(resetAdv.candidates.every((c) => JSON.stringify(c.actions[0]) !== JSON.stringify(slideRight))).toBe(true);
   });
+
+  it("backjumps to hard-prune dead-end transitions, triggers helper after 2 failures, and ranks negative tactics first", () => {
+    const map = makeOpeningMap();
+    const session = new IntelligenceSession(
+      {
+        map,
+        mapVersion: map.rulesetVersion,
+        sourcePath: "synthetic",
+        scope,
+        knowledge: { revision: 0, lessons: [] },
+        mode: "auto",
+        learn: true,
+        allowSourceMap: true,
+        strategy: "safe",
+        branches: 1,
+      },
+      "source-assisted",
+    );
+    const stateA: BoardState = {
+      observationId: "obs_a",
+      stateId: "obs_a",
+      mapVersion: map.rulesetVersion,
+      levelId: "L11",
+      attempt: 1,
+      phase: "playing",
+      confidence: "inferred",
+      pieces: [{ id: "p0", color: "yellow", cells: [[1, 1]], lock: { status: "none" } }],
+      counters: { pieces: 1 },
+      uncertainties: [],
+      calibration: {
+        observationId: "obs_a",
+        viewportCss: { width: 800, height: 600 },
+        boardRect: { x: 100, y: 100, width: 600, height: 500 },
+      },
+    };
+    const stateB: BoardState = {
+      ...stateA,
+      observationId: "obs_b",
+      stateId: "obs_b",
+      pieces: [{ id: "p0", color: "yellow", cells: [[1, 2]], lock: { status: "none" } }],
+      calibration: { ...stateA.calibration!, observationId: "obs_b" },
+    };
+    const slideRight = { kind: "slide" as const, pieceId: "p0", direction: "right" as const, distanceCells: 1 };
+    const status = session.confirm({ before: stateA, action: slideRight, expected: stateB }, stateB, true);
+    expect(status).toBe("passed");
+    expect(session.counters.canvasVerifiedTransitions).toBe(1);
+    expect(session.counters.verifiedTransitions).toBe(1);
+
+    session.recordOutcome({ before: stateA, action: slideRight, expected: stateB }, { kind: "observed_change", visibleChanged: true });
+    const sig1 = session.recordEpisodeFailure("obs_fail_1", "deadlock", "L11");
+    expect(sig1?.kind).toBe("dead_end_transition");
+    expect(session.getLevelFailures("L11")).toBe(1);
+    const sig2 = session.recordEpisodeFailure("obs_fail_2", "deadlock", "L11");
+    expect(sig2).not.toBeNull();
+    expect(session.getLevelFailures("L11")).toBe(2);
+
+    const obsAfter = {
+      observationId: "obs_after",
+      viewportCss: { width: 800, height: 600 },
+      textSummary: "LEVEL 11 Moves 0 Pieces 1",
+    } as unknown as Observation;
+    expect(session.acceptVisionBoard(obsAfter, { levelId: "L11", pieces: stateA.pieces, boardRect: stateA.calibration!.boardRect })).toBe(true);
+    const adv = session.query(obsAfter);
+    expect(adv.helperRecommended).toBe(true);
+    expect(adv.levelFailureCount).toBe(2);
+    // After 2+ failures, auto-pilot suspends hijacking so the LLM drives.
+    expect(session.planned(obsAfter)).toBeNull();
+
+    const ranked = describeTopTactics([
+      {
+        id: "pos1",
+        scopeKey: "s",
+        levelKey: "*",
+        kind: "exit_first",
+        signature: "pos",
+        rule: {},
+        description: "POSITIVE EXIT FIRST",
+        successCount: 10,
+        failCount: 0,
+        confidence: 0.92,
+        lastRunId: "r1",
+        updatedAt: "2026-12-25T10:00:00Z",
+      },
+      {
+        id: "neg1",
+        scopeKey: "s",
+        levelKey: "L11",
+        kind: "dead_end_transition",
+        signature: "neg",
+        rule: {},
+        description: "NEGATIVE DEAD END",
+        successCount: 0,
+        failCount: 5,
+        confidence: 0.14,
+        lastRunId: "r1",
+        updatedAt: "2026-12-25T11:00:00Z",
+      },
+    ], "L11", 5);
+    expect(ranked[0]).toBe("NEGATIVE DEAD END");
+  });
 });

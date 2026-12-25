@@ -79,6 +79,8 @@ export interface ModelDecision {
   invalidOutput?: boolean;
   mapCandidateId?: string;
   boardObservation?: unknown;
+  /** Optional structured game-agnostic visual event reported by the model. */
+  screenEvent?: "deadlock" | "level_failed" | "out_of_lives" | "side_mode" | "level_complete";
   /** Safe host-side diagnostic for an optional helper failure. */
   advisoryError?: string;
   proposedFindings?: ModelProposedFinding[];

@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import type { ExperienceBoard, ExperienceIntent } from "./contracts.js";
 
-export type TacticKind = "clear_blocker" | "exit_first" | "avoid_dead_action" | "general_tactic";
+export type TacticKind = "clear_blocker" | "exit_first" | "avoid_dead_action" | "dead_end_transition" | "general_tactic";
 
 export interface TacticRecord {
   id: string;
@@ -143,8 +143,8 @@ export function scoreActionWithTactics(
   for (const tactic of tactics) {
     if (tactic.levelKey !== "*" && tactic.levelKey !== levelId) continue;
 
-    if (tactic.kind === "avoid_dead_action" && tactic.signature === deadSig) {
-      if (tactic.failCount >= 1 && tactic.failCount > tactic.successCount) {
+    if ((tactic.kind === "avoid_dead_action" || tactic.kind === "dead_end_transition") && tactic.signature === deadSig) {
+      if (tactic.failCount >= 1 && tactic.failCount >= tactic.successCount) {
         return -1;
       }
       continue;
@@ -186,31 +186,68 @@ export function scoreActionWithTactics(
 }
 
 /**
- * Select concise, high-confidence tactics for the current level (plus cross-level tactics)
- * to include in planner/LLM advisories.
+ * Collect hard-blocked `${boardFingerprint}|${actionJson}` keys for the current level
+ * from persisted dead-end transitions and repeatedly failing dead actions.
+ */
+export function collectBlockedTransitions(
+  tactics: readonly TacticRecord[],
+  levelId: string,
+): Set<string> {
+  const blocked = new Set<string>();
+  for (const tactic of tactics) {
+    if (tactic.levelKey !== levelId) continue;
+    if (tactic.kind === "dead_end_transition" && tactic.failCount >= 1) {
+      blocked.add(tactic.signature);
+    } else if (tactic.kind === "avoid_dead_action" && tactic.failCount >= 2 && tactic.failCount > tactic.successCount) {
+      blocked.add(tactic.signature);
+    }
+  }
+  return blocked;
+}
+
+/**
+ * Select concise tactics for the current level (plus cross-level tactics).
+ * Negative constraints (`dead_end_transition`, `avoid_dead_action`) are ordered
+ * by `failCount DESC` so the strongest warnings never get buried below positive
+ * tactics sorted by `confidence DESC`.
  */
 export function describeTopTactics(
   tactics: readonly TacticRecord[],
   levelId?: string,
-  limit = 10,
+  limit = 8,
 ): string[] {
   if (!tactics.length) return [];
   const relevant = tactics.filter((t) => {
     if (t.levelKey === "*") return true;
     return levelId ? t.levelKey === levelId : false;
   });
-  const sorted = [...relevant].sort((a, b) => {
-    const aLevel = levelId && a.levelKey === levelId ? 1 : 0;
-    const bLevel = levelId && b.levelKey === levelId ? 1 : 0;
-    if (aLevel !== bLevel) return bLevel - aLevel;
-    const aActive = a.kind === "avoid_dead_action" ? a.failCount : a.successCount;
-    const bActive = b.kind === "avoid_dead_action" ? b.failCount : b.successCount;
-    if (b.confidence !== a.confidence) return b.confidence - a.confidence;
-    return bActive - aActive;
-  });
+  const isNegative = (t: TacticRecord) =>
+    t.kind === "dead_end_transition" || t.kind === "avoid_dead_action";
+
+  const negatives = relevant
+    .filter(isNegative)
+    .sort((a, b) => {
+      const aDeadEnd = a.kind === "dead_end_transition" ? 1 : 0;
+      const bDeadEnd = b.kind === "dead_end_transition" ? 1 : 0;
+      if (aDeadEnd !== bDeadEnd) return bDeadEnd - aDeadEnd;
+      if (b.failCount !== a.failCount) return b.failCount - a.failCount;
+      return b.updatedAt.localeCompare(a.updatedAt);
+    });
+
+  const positives = relevant
+    .filter((t) => !isNegative(t))
+    .sort((a, b) => {
+      const aLevel = levelId && a.levelKey === levelId ? 1 : 0;
+      const bLevel = levelId && b.levelKey === levelId ? 1 : 0;
+      if (aLevel !== bLevel) return bLevel - aLevel;
+      if (b.confidence !== a.confidence) return b.confidence - a.confidence;
+      return b.successCount - a.successCount;
+    });
+
+  const ordered = [...negatives.slice(0, Math.min(4, limit)), ...positives];
   const out: string[] = [];
   const seen = new Set<string>();
-  for (const t of sorted) {
+  for (const t of ordered) {
     if (seen.has(t.description)) continue;
     seen.add(t.description);
     out.push(t.description);
