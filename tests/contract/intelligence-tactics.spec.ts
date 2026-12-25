@@ -449,7 +449,7 @@ describe("opening-fit dead-end merge guard and oscillation detector", () => {
     expect(sig1?.kind).toBe("dead_end_transition");
     expect(session.getLevelFailures("L11")).toBe(1);
     const sig2 = session.recordEpisodeFailure("obs_fail_2", "deadlock", "L11");
-    expect(sig2).not.toBeNull();
+    expect(sig2).toBeNull();
     expect(session.getLevelFailures("L11")).toBe(2);
 
     const obsAfter = {

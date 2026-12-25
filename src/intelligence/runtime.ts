@@ -241,8 +241,6 @@ export class IntelligenceSession {
     for (const t of this.tactics) {
       if (t.kind === "dead_end_transition" && t.failCount >= 1) {
         this.inferredDeadEndActions.add(t.signature);
-        const prev = this.levelFailureCounts.get(t.levelKey) ?? 0;
-        this.levelFailureCounts.set(t.levelKey, Math.max(prev, t.failCount));
       }
     }
   }
@@ -298,9 +296,11 @@ export class IntelligenceSession {
       : this.inferredRecentHistory;
 
     let chosen: { levelId: string; fp: string; actionKey: string; action: SemanticAction; irreversible: boolean } | undefined;
+    // Prefer blocking the last unblocked `merge` (the primary cause of oversized
+    // deadlock pieces); never poison a legal `exit` move as a dead end.
     for (let i = levelHistory.length - 1; i >= 0; i--) {
       const candidate = levelHistory[i]!;
-      if (candidate.irreversible && !this.inferredDeadEndActions.has(candidate.actionKey)) {
+      if (candidate.action.kind === "merge" && !this.inferredDeadEndActions.has(candidate.actionKey)) {
         chosen = candidate;
         break;
       }
@@ -308,14 +308,11 @@ export class IntelligenceSession {
     if (!chosen) {
       for (let i = levelHistory.length - 1; i >= 0; i--) {
         const candidate = levelHistory[i]!;
-        if (!this.inferredDeadEndActions.has(candidate.actionKey)) {
+        if (candidate.action.kind !== "exit" && !this.inferredDeadEndActions.has(candidate.actionKey)) {
           chosen = candidate;
           break;
         }
       }
-    }
-    if (!chosen) {
-      chosen = levelHistory.at(-1);
     }
 
     const targetLevel = chosen?.levelId ?? levelId;
@@ -470,7 +467,7 @@ export class IntelligenceSession {
       const regressed =
         (prevMoves !== undefined && prevMoves >= 2 && movesNow < prevMoves && movesNow <= 1) ||
         (prevPieces !== undefined && piecesNow !== undefined && piecesNow > prevPieces && movesNow === 0);
-      if (regressed && this.inferredRecentHistory.some((h) => h.levelId === detectedLevelId)) {
+      if (regressed && this.inferredRecentHistory.some((h) => h.levelId === detectedLevelId && h.action.kind === "merge")) {
         this.recordEpisodeFailure(observation.observationId, "reset_or_regression", detectedLevelId);
       }
       this.lastLevelMoves.set(detectedLevelId, movesNow);

@@ -1455,7 +1455,7 @@ export async function executeRun(input: ExecuteRunInput): Promise<ExecuteRunResu
       if (decision.modelRole === "helper" && intelligence) {
         intelligence.markHelperConsulted(intelligence.currentBoard?.levelId);
       }
-      if (intelligence && (decision.screenEvent === "deadlock" || decision.screenEvent === "level_failed")) {
+      if (intelligence && decision.screenEvent === "deadlock") {
         const deadEndSignal = intelligence.recordEpisodeFailure(currentObs.observationId, decision.screenEvent);
         if (deadEndSignal && knowledge && intelligence.config.learn) {
           try {
