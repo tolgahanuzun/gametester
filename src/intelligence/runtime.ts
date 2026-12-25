@@ -166,8 +166,24 @@ export interface MapAdvisory {
   vision?: { levels: Array<{ id: string; rows: number; cols: number }>; controls: GameMap["controls"] };
 }
 
+function narrowVisionLevels(levels: GameMap["levels"], observation: Observation): Array<{ id: string; rows: number; cols: number }> {
+  const all = levels.map(({ id, topology: { rows, cols } }) => ({ id, rows, cols }));
+  const text = observation.textSummary ?? "";
+  if (!text) return all;
+  const levelMatch = /\b(?:LEVEL|LVL|BÖLÜM)\s*0*(\d{1,4})\b/i.exec(text) ?? /\bL0*(\d{1,4})\b/.exec(text);
+  if (!levelMatch) return all;
+  const num = Number(levelMatch[1]);
+  if (!Number.isFinite(num) || num <= 0) return all;
+  const target = all.filter((lvl) => {
+    const idMatch = /^L0*(\d+)$/i.exec(lvl.id);
+    return idMatch ? Number(idMatch[1]) === num : false;
+  });
+  return target.length > 0 ? target : all;
+}
+
 export class IntelligenceSession {
   readonly counters = { mapLookups: 0, mappedActions: 0, verifiedTransitions: 0, guardMisses: 0, learnedReorders: 0, visualFallbacks: 0, inferredActions:0 };
+  lastVisionBoardRejection: string | null = null;
   private board: BoardState | null = null;
   private candidates: Candidate[] = [];
   private queue: SemanticAction[] = [];
@@ -194,12 +210,15 @@ export class IntelligenceSession {
   }
 
   acceptVisionBoard(observation:Observation,value:unknown) {
-    if (this.board || this.mode==="visual-only" || !value || typeof value!=="object") return false;
+    this.lastVisionBoardRejection = null;
+    if (this.board) { this.lastVisionBoardRejection = "already_observed"; return false; }
+    if (this.mode==="visual-only") { this.lastVisionBoardRejection = "visual_only"; return false; }
+    if (!value || typeof value!=="object") { this.lastVisionBoardRejection = "invalid_payload"; return false; }
     const raw=value as Record<string,unknown>;
     const levelId=raw["levelId"];
-    if (typeof levelId!=="string") return false;
+    if (typeof levelId!=="string") { this.lastVisionBoardRejection = "missing_level_id"; return false; }
     const level=this.config.map.levels.find((item)=>item.id===levelId);
-    if (!level) return false;
+    if (!level) { this.lastVisionBoardRejection = `unknown_level:${levelId}`; return false; }
     try {
       const calibration=raw["boardRect"] ? {observationId:observation.observationId,viewportCss:observation.viewportCss,boardRect:raw["boardRect"]}
         : resolveCalibration(level,observation);
@@ -208,10 +227,15 @@ export class IntelligenceSession {
         attempt:this.attempt,observationId:observation.observationId,phase:"playing",confidence:"inferred",
         pieces:raw["pieces"],calibration,uncertainties:[],
       },this.config.map);
-      if (parsed.pieces.length===0 || !parsed.calibration) return false;
+      if (parsed.pieces.length===0) { this.lastVisionBoardRejection = "empty_pieces"; return false; }
+      if (!parsed.calibration) { this.lastVisionBoardRejection = "missing_calibration"; return false; }
       this.board=parsed;
       return true;
-    } catch { return false; }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.lastVisionBoardRejection = `parse_error:${msg.slice(0, 160)}`;
+      return false;
+    }
   }
 
   query(observation: Observation): MapAdvisory {
@@ -224,7 +248,7 @@ export class IntelligenceSession {
       // A visual-only VLM must not be gifted a hidden level map. An explicit
       // source-assisted canvas run can use the schema for current-frame reading.
       return this.mode === "visual-only" || this.config.mode!=="auto" ? base : { ...base, vision: {
-        levels: map.levels.map(({ id, topology: { rows,cols } })=>({id,rows,cols})), controls: map.controls,
+        levels: narrowVisionLevels(map.levels, observation), controls: map.controls,
       } };
     }
     base.lessons = applicableLessons(knowledge, { mode: this.mode, board: experienceBoard(map,board) }).map(describeLesson);
